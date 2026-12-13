@@ -1,10 +1,11 @@
 import { z } from "zod";
 import type { Finding } from "./finding";
 
+// A stage 2 decision that closes one earlier finding. The field descriptions reach the model as submit_review parameter docs.
 export const validatorDecision = z.object({
-  findingId: z.string().min(1),
+  findingId: z.string().min(1).describe("The id of a finding with status posted and disposition open."),
   disposition: z.enum(["fixed", "retracted"]),
-  reason: z.string().trim().min(1).max(4000),
+  reason: z.string().trim().min(1).max(4000).describe("The evidence, published on the merge request as written."),
 });
 
 export const savedFindingDecision = validatorDecision.extend({

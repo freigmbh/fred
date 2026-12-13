@@ -21,6 +21,7 @@ export const publicationEffect = z.discriminatedUnion("kind", [
 
 // The worker saves this immutable publication intent before its first GitLab write.
 export const reviewResult = z.object({
+  target: diffPosition.pick({ baseSha: true, startSha: true }).extend({ branch: z.string().min(1) }).optional(),
   findings: z.array(finding),
   findingDecisions: z.array(savedFindingDecision),
   effects: z.array(publicationEffect),

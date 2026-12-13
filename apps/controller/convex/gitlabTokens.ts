@@ -17,34 +17,42 @@ const memberProject = z.object({ id: z.number(), path_with_namespace: z.string()
 const membership = z.object({ access_level: z.number() });
 const label = z.object({ name: z.string() });
 
-// Throws a `project_token` ConvexError whose message the admin sees next to the project.
+// Throws a `project_token` ConvexError whose message the admin sees next to the project: the token itself is at fault.
 function problem(message: string): never {
   throw new ConvexError({ code: "project_token", message });
 }
 
-// Reads and writes GitLab as one token for the admin. Every failure becomes a `problem`; nothing is retried.
+// Throws a `gitlab_unavailable` ConvexError with an admin-facing message: GitLab could not be asked or did not answer as
+// GitLab, so the token is not known to be at fault and the admin UI leaves the token field alone.
+function unavailable(message: string): never {
+  throw new ConvexError({ code: "gitlab_unavailable", message });
+}
+
+// Reads and writes GitLab as one token for the admin. A failure of the token becomes a `problem`, a failure to reach or
+// understand GitLab `unavailable`; nothing is retried.
 function adminRequests(token: string, fetcher: typeof fetch) {
   const rest = gitlabRest(token, fetcher);
-  if (!rest) problem("Set GITLAB_URL on the controller.");
+  if (!rest) unavailable("Set GITLAB_URL on the controller.");
   return async <A>(path: string, schema: z.ZodType<A>, json?: unknown) => {
     const route = path.split("?")[0];
     let response: Response;
     try {
       response = await rest(path, json === undefined ? {} : { method: "POST", json });
     } catch {
-      problem("GitLab is unreachable from the controller. Try again.");
+      unavailable("GitLab is unreachable from the controller. Try again.");
     }
     if (response.status === 401) problem("GitLab rejected the token. It is revoked, expired, or mistyped.");
     if (response.status === 403) problem(`GitLab refused ${route}. Give the token the api scope and the Developer role.`);
-    if (!response.ok) problem(`GitLab answered HTTP ${response.status} for ${route}.`);
+    if (!response.ok) unavailable(`GitLab answered HTTP ${response.status} for ${route}.`);
     const parsed = schema.safeParse(await response.json().catch(() => undefined));
-    if (!parsed.success) problem(`GitLab returned an unexpected response for ${route}.`);
+    if (!parsed.success) unavailable(`GitLab returned an unexpected response for ${route}.`);
     return parsed.data;
   };
 }
 
 // Identifies a project access token: its metadata, its bot user, the single project it belongs to, and the bot's role there.
-// Throws a `project_token` ConvexError with an admin-facing message when the token cannot review.
+// Throws a `project_token` ConvexError with an admin-facing message when the token cannot review, and `gitlab_unavailable`
+// when GitLab could not be asked.
 export async function inspectProjectToken(token: string, fetcher: typeof fetch = fetch) {
   const get = adminRequests(token, fetcher);
   const self = await get("personal_access_tokens/self", tokenSelf);
@@ -64,13 +72,17 @@ export async function inspectProjectToken(token: string, fetcher: typeof fetch =
   };
 }
 
-// Creates the review labels the project cannot see yet, as project labels. Returns the names it created.
-export async function ensureReviewLabels(token: string, gitlabProjectId: string, fetcher: typeof fetch = fetch) {
+type WantedLabel = { name: string; color: string; description: string };
+
+// Creates the given FRED labels the project cannot see yet, as project labels: `reviewLabels` on connect, `sizeLabels` when
+// size labels are switched on. Returns the names it created.
+export async function ensureLabels(token: string, gitlabProjectId: string, labels: readonly WantedLabel[], fetcher: typeof fetch = fetch) {
   const request = adminRequests(token, fetcher);
   const project = `projects/${encodeURIComponent(gitlabProjectId)}`;
-  const visible = await request(`${project}/labels?include_ancestor_groups=true&search=fred-review&per_page=100`, z.array(label));
-  const missing = reviewLabels.filter((wanted) => !visible.some((existing) => existing.name === wanted.name));
-  for (const wanted of missing) await request(`${project}/labels`, label, wanted);
+  const family = encodeURIComponent(labels[0]?.name.split("::")[0] ?? "fred-");
+  const visible = await request(`${project}/labels?include_ancestor_groups=true&search=${family}&per_page=100`, z.array(label));
+  const missing = labels.filter((wanted) => !visible.some((existing) => existing.name === wanted.name));
+  for (const { name, color, description } of missing) await request(`${project}/labels`, label, { name, color, description });
   return missing.map((created) => created.name);
 }
 

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Effect, Semaphore } from "effect";
-import type { ClaimedJob, JobControl } from "./controller";
+import type { ClaimedJob, JobControl, UsageStage } from "./controller";
 import { usageSnapshot, type UsageSnapshot } from "./provider";
 import { ParseError } from "./errors";
 
@@ -12,7 +12,7 @@ const tokenCounts = (sample: UsageSnapshot) => ({
 
 // Serializes cumulative observations and advances the baseline only after the ledger acknowledges them.
 // Unpriced requests skip their usage row and advance only token counters, preserving the next priced delta.
-export const makeUsage = (job: ClaimedJob, controller: JobControl, stage: "detect" | "validate", model: string) => Effect.gen(function* () {
+export const makeUsage = (job: ClaimedJob, controller: JobControl, { stage, stageId }: UsageStage, model: string) => Effect.gen(function* () {
   const semaphore = yield* Semaphore.make(1);
   let previous = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, costUsd: 0 };
   let complete = false;
@@ -38,16 +38,16 @@ export const makeUsage = (job: ClaimedJob, controller: JobControl, stage: "detec
       costUsd: Math.max(0, current.costUsd - previous.costUsd),
     };
     if (Object.values(delta).some((value) => value > 0)) {
-      const eventKey = `${stage}:${createHash("sha256").update(JSON.stringify(current)).digest("hex")}`;
-      yield* controller.recordUsage({ ...delta, eventKey, provider: job.provider, model: sample.model ?? model, stage, priceTableVersion: "openrouter-reported-v1" });
+      const eventKey = `${stageId}:${job.leaseGeneration}:${createHash("sha256").update(JSON.stringify(current)).digest("hex")}`;
+      yield* controller.recordUsage({ ...delta, eventKey, provider: job.provider, model: sample.model ?? model, stage, stageId, priceTableVersion: "openrouter-reported-v1" });
     }
     previous = current;
-    if (sample.final && !gap) { yield* controller.confirmUsage(stage); complete = true; }
+    if (sample.final && !gap) { yield* controller.confirmUsage({ stage, stageId }); complete = true; }
   }));
   return {
     observe,
     finish: () => Effect.gen(function* () {
-      if (!complete || gap) yield* controller.markUsageIncomplete(`Final ${stage} usage is unconfirmed`);
+      if (!complete || gap) yield* controller.markUsageIncomplete(`Final ${stageId} usage is unconfirmed`);
       return complete && !gap;
     }),
   };

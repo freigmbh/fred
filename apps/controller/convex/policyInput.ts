@@ -14,31 +14,39 @@ async function monthSpendUsd(ctx: QueryCtx, developerId: Id<"developers">, month
   return usdOf(row?.costMicroUsd ?? 0);
 }
 
+// The stored inputs of a policy decision that do not depend on the project: maintenance, the kill switch, the developer's
+// block, and their budget and recorded spend in the month of `now`. The developer's own page evaluates them as they are, so
+// it never disagrees with the gate.
+export async function developerPolicyInput(ctx: QueryCtx, developer: Doc<"developers">, settings: Doc<"settings">, now: number) {
+  const month = monthOf(now, settings.orgTimezone);
+  const [budget, spend] = await Promise.all([
+    ctx.db
+      .query("budgets")
+      .withIndex("by_developer", (q) => q.eq("developerId", developer._id))
+      .unique(),
+    monthSpendUsd(ctx, developer._id, month),
+  ]);
+  return {
+    maintenanceMode: maintenanceMode(),
+    globalEnabled: settings.globalEnabled,
+    developer,
+    monthSpendUsd: spend,
+    budgetUsd: budget?.monthlyUsd ?? settings.defaultBudgetUsd,
+    month,
+  };
+}
+
 // Loads the stored inputs of one policy decision and evaluates it. Called at enqueue and at new-analysis claim.
 export async function checkPolicy(
   ctx: QueryCtx,
   args: { developer: Doc<"developers">; projectId: Id<"projects">; provider: Doc<"reviewJobs">["provider"]; now: number },
 ) {
-  const settings = await loadSettings(ctx);
-  const month = monthOf(args.now, settings.orgTimezone);
-  const [projectPolicy, budget, spend] = await Promise.all([
+  const [input, projectPolicy] = await Promise.all([
+    developerPolicyInput(ctx, args.developer, await loadSettings(ctx), args.now),
     ctx.db
       .query("projectPolicies")
       .withIndex("by_project_provider", (q) => q.eq("projectId", args.projectId).eq("provider", args.provider))
       .unique(),
-    ctx.db
-      .query("budgets")
-      .withIndex("by_developer", (q) => q.eq("developerId", args.developer._id))
-      .unique(),
-    monthSpendUsd(ctx, args.developer._id, month),
   ]);
-  return evaluatePolicy({
-    maintenanceMode: maintenanceMode(),
-    globalEnabled: settings.globalEnabled,
-    developer: args.developer,
-    projectDeniesProvider: projectPolicy?.allowed === false,
-    monthSpendUsd: spend,
-    budgetUsd: budget?.monthlyUsd ?? settings.defaultBudgetUsd,
-    month,
-  });
+  return evaluatePolicy({ ...input, projectDeniesProvider: projectPolicy?.allowed === false });
 }

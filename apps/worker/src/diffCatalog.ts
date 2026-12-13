@@ -6,7 +6,7 @@ import { indexPatch, type PatchLine, type ReviewContext, type ReviewFile } from 
 export const maximumPageBytes = 32 * 1024;
 const maximumInlinePatchBytes = 12 * 1024;
 
-const pageBudget = z.number().int().min(1024).max(maximumPageBytes).default(16 * 1024);
+export const pageBudget = z.number().int().min(1024).max(maximumPageBytes).default(16 * 1024);
 const cursor = z.object({ line: z.number().int().nonnegative(), column: z.number().int().nonnegative() }).strict();
 const range = z.enum(["scope", "full"]);
 export const readDiffInput = z.object({
@@ -22,14 +22,14 @@ export const diffPage = z.object({
   lines: z.array(cursor.extend({ oldLine: z.number().int().nullable(), newLine: z.number().int().nullable(), text: z.string() })),
   nextCursor: cursor.nullable(),
 });
-// The JSON a list_diffs call returns.
+// The JSON a list_diffs or list_findings call returns.
 export const catalogPage = z.object({ text: z.string(), nextCursor: z.number().int().nonnegative().nullable() });
 type Range = z.infer<typeof range>;
 type Cursor = z.infer<typeof cursor>;
 
 const deferredHint = "Diff ranges were available on demand through read_diff. This does not establish which ranges the model read.";
-const manifestLegend = "path is the new path, oldPath is present only when different; scopeAndFull means identical ranges; scope=null means full-MR context only";
-const patchesHeading = "\n\nINLINE PATCHES (use read_diff for every other patch; an available patch is not proof it was reviewed):\n";
+const manifestLegend = "one JSON row each; path is the new path, oldPath the old one after a rename; scopeAndFull: one patch is both ranges; scope null: context only";
+const patchesHeading = "\n\nINLINE PATCHES (read_diff serves every other patch):\n";
 
 // Raised when the fixed prompt sections leave no room for even the paged catalog instructions.
 export const oversizedReviewInput = () => new ProviderError({
@@ -53,6 +53,18 @@ function largestFit(limit: number, fits: (length: number) => boolean) {
     else high = mid - 1;
   }
   return low;
+}
+
+// One page of newline-joined JSON rows from a UTF-16 `cursor`, whose JSON encoding stays within `maxBytes`. It ends on a
+// whole row when one fits and never splits a surrogate pair. Undefined for a cursor no earlier page returned.
+export function pageOfRows(rows: string, cursor: number, maxBytes: number): z.infer<typeof catalogPage> | undefined {
+  if (cursor > rows.length || splitsSurrogate(rows, cursor)) return undefined;
+  const page = (end: number) => ({ text: rows.slice(cursor, end), nextCursor: end < rows.length ? end : null });
+  let end = cursor + largestFit(Math.min(rows.length - cursor, maxBytes), (length) => byteLength(JSON.stringify(page(cursor + length))) <= maxBytes);
+  if (splitsSurrogate(rows, end)) end--;
+  const rowEnd = rows.lastIndexOf("\n", end - 1) + 1;
+  if (end < rows.length && rowEnd > cursor) end = rowEnd;
+  return page(end);
 }
 
 // One range's patch, copied out of the caller-owned diff so later mutations cannot change served pages. Recovered raw context has no inline anchors.
@@ -96,7 +108,7 @@ export function makeDiffCatalog(context: Pick<ReviewContext, "fullDiff" | "revie
     ...(entry.shared ? { scopeAndFull: entry.scope } : { scope: entry.scope, full: entry.full }),
   })).join("\n");
   const inlineManifest = `CHANGED FILES (all entries; ${manifestLegend}):\n${manifestRows || "No changed files."}${patchesHeading}`;
-  const pagedManifest = `CHANGED FILES (${entries.length} entries; ${manifestLegend}):\nThe catalog is available through list_diffs. Read every page before selecting patches to inspect. Concatenate returned text to reconstruct the JSON-lines catalog; a long row may span pages. Follow nextCursor until null. No patches are inlined; use read_diff for patch text.`;
+  const pagedManifest = `CHANGED FILES (${entries.length} entries; ${manifestLegend}):\nThe catalog is available through list_diffs: read it to its end first. No patches are inlined; read_diff serves them.`;
 
   // Renders the manifest and as many small patches as the budget allows; the paged manifest replaces both when even the manifest is too large.
   const render = (budgetBytes: number) => Effect.gen(function* () {
@@ -126,14 +138,9 @@ export function makeDiffCatalog(context: Pick<ReviewContext, "fullDiff" | "revie
   const list = (input: unknown) => Effect.gen(function* () {
     const parsed = listDiffsInput.safeParse(input);
     if (!parsed.success) return yield* new SandboxError({ message: `Invalid list_diffs arguments. Use the returned continuation cursor and a response budget from 1024 to ${maximumPageBytes} bytes.` });
-    const { cursor, maxBytes } = parsed.data;
-    if (cursor > manifestRows.length || splitsSurrogate(manifestRows, cursor)) return yield* new SandboxError({ message: "Invalid catalog cursor. Use the nextCursor returned by list_diffs." });
-    const response = (end: number) => JSON.stringify({ text: manifestRows.slice(cursor, end), nextCursor: end < manifestRows.length ? end : null } satisfies z.infer<typeof catalogPage>);
-    let end = cursor + largestFit(Math.min(manifestRows.length - cursor, maxBytes), (length) => byteLength(response(cursor + length)) <= maxBytes);
-    if (splitsSurrogate(manifestRows, end)) end--;
-    const rowEnd = manifestRows.lastIndexOf("\n", end - 1) + 1;
-    if (end < manifestRows.length && rowEnd > cursor) end = rowEnd;
-    return response(end);
+    const page = pageOfRows(manifestRows, parsed.data.cursor, parsed.data.maxBytes);
+    if (!page) return yield* new SandboxError({ message: "Invalid catalog cursor. Use the nextCursor returned by list_diffs." });
+    return JSON.stringify(page);
   });
 
   // Serves one page of a patch from a line and column cursor, continuing mid-line when a single line exceeds the budget.
@@ -142,7 +149,7 @@ export function makeDiffCatalog(context: Pick<ReviewContext, "fullDiff" | "revie
     if (!parsed.success) return yield* new SandboxError({ message: "Invalid read_diff arguments. Use a catalog ID, scope or full range, and the returned continuation cursor." });
     const { id, range, maxBytes } = parsed.data;
     const patch = items.find(({ entry }) => entry.id === id)?.patches[range];
-    if (!patch) return yield* new SandboxError({ message: "This diff ID or range is unavailable. Check CHANGED FILES; full-MR context never expands review scope." });
+    if (!patch) return yield* new SandboxError({ message: "No such diff ID or range. Use an ID and a range that CHANGED FILES lists." });
     const { text } = patch;
     const index = linesOf(patch);
     let { line, column } = parsed.data.cursor;

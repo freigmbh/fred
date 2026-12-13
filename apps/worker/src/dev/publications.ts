@@ -5,7 +5,7 @@ import { Effect, Layer } from "effect";
 import { z } from "zod";
 import { GitLabError } from "../errors";
 import { fixtureContext } from "../fixtures";
-import { GitLab, type GitLabReview, type MrScope } from "../gitlab";
+import { GitLab, type GitLabMr, type GitLabReview, type MrScope } from "../gitlab";
 import type { ReviewContext } from "../reviewInput";
 
 const publication = z.object({
@@ -44,13 +44,20 @@ export const openPublications = (path: string) => Effect.gen(function* () {
         catch: () => new GitLabError({ message: "Cannot persist local publication capture" }),
       });
       return {
+        forTarget() { return this; },
         loadContext: () => Effect.succeed<ReviewContext | undefined>(context), isCurrent: () => Effect.succeed(true), ensureLabels: () => Effect.void,
         findSummary: (marker: string) => Effect.sync(() => { const row = find("summary", marker); return row ? { noteId: row.id } : undefined; }),
         publishSummary: (input: { marker: string; body: string }) => save({ kind: "summary", marker: input.marker, body: input.body }).pipe(Effect.map((row) => ({ noteId: row.id }))),
+        // A capture is append-only, so a rewritten summary is a second row beside the one first published.
+        updateSummary: (input: { noteId: string; rewrite: (body: string) => string }) => Effect.suspend(() => {
+          const first = rows.find((row) => row.id === input.noteId);
+          const body = first?.body === undefined ? undefined : input.rewrite(first.body);
+          return first === undefined || body === first.body ? Effect.void : save({ kind: "summary", marker: `${first.marker}:linked`, body }).pipe(Effect.asVoid);
+        }),
         publishDiscussion: (input: { marker: string; body: string }) => save({ kind: "finding", marker: input.marker, body: input.body }).pipe(Effect.map((row) => ({ discussionId: row.id, noteId: row.id }))),
         resolveDiscussion: (input: { marker: string; body: string }) => save({ kind: "resolve", marker: input.marker, body: input.body }).pipe(Effect.asVoid),
         setLabel: (label: ReviewVerdict) => save({ kind: "label", label }).pipe(Effect.asVoid),
-      } satisfies GitLabReview;
+      } satisfies GitLabReview & GitLabMr;
     };
     return Layer.succeed(GitLab, { forMr: capture, forReview: capture });
   };

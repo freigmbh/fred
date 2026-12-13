@@ -1,3 +1,5 @@
+import { localGitLabUrl } from './gitlab.mjs';
+
 export const backendImage = 'ghcr.io/convex/convex-backend:4d58e45bcf49d01ec696b31db7faec7362df45ad';
 const dashboardImage = 'ghcr.io/convex/convex-dashboard@sha256:284a2638e0c1a4ec0c2327d8219776f3a426ca5824b81686ae4d9454dc0ce8ed';
 
@@ -10,6 +12,7 @@ export function composeConfig({ name, sourceHash, secret, workerSecret, webhookS
       FRED_DEV_ONLY: '1', FRED_DEV_SOURCE_HASH: sourceHash,
       CONVEX_URL: 'http://127.0.0.1:3210', CONVEX_SELF_HOSTED_URL: 'http://127.0.0.1:3210',
       CONVEX_SELF_HOSTED_ADMIN_KEY: adminKey, WORKER_SECRET: workerSecret, GITLAB_WEBHOOK_SECRET: webhookSecret, ADMIN_SECRET: adminSecret,
+      GITLAB_URL: localGitLabUrl,
     },
   };
   return {

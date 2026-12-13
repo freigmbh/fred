@@ -1,22 +1,26 @@
-import { denialGate, finishedStatuses, inFlightStatuses, retiredProviders, type DenialGate } from "@fred/contracts";
+import { denialGate, finishedStatuses, retiredProviders, type DenialGate } from "@fred/contracts";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import { query, type QueryCtx } from "./_generated/server";
 import { adminAuth, requireAdmin } from "./adminAuth";
+import { developerSummary } from "./developers";
 import { jobSnapshot, readSnapshot } from "./diagnosticCapture";
 import { gitlabWebUrl } from "./gitlabConfig";
-import { jobsWithStatus } from "./jobLifecycle";
+import { endedAt, jobsWithStatus } from "./jobLifecycle";
 import { dayOf, daysOfMonth, monthOf, workingDays } from "./month";
 import { noteKeys } from "./noteKeys";
-import { findingCounts, savedResult, verdictOf } from "./reviewOutcomes";
+import { budgetBalance } from "./policy";
+import { findingCounts, postedNothing, savedResult, verdictOf } from "./reviewOutcomes";
 import { failureKind, provider as providerArg } from "./schema";
 import { loadSettings, maintenanceMode } from "./settings";
 import { type Amounts, sumAmounts, usdOf } from "./usageRollups";
 import { literals } from "./validators";
 
+export { access, setAdmin } from "./adminAccess";
 export { exportManifest, exportPage } from "./dataExport";
-export { checkProject, connectProject, disconnectProject, projects, savePipeline } from "./adminProjects";
+export { checkProject, connectProject, disconnectProject, modelNames, projects, savePipeline } from "./adminProjects";
 export { refreshModels } from "./openrouterCatalog";
+export { setSizeLabels } from "./sizeLabels";
 export { downloadTranscript, setTranscriptCollection } from "./transcripts";
 
 type Job = Doc<"reviewJobs">;
@@ -39,11 +43,6 @@ function isDenialGate(reason: string): reason is DenialGate {
   return denialGate.safeParse(reason).success;
 }
 
-// A budget owner as admin rows show one, or null for a missing developer.
-function developerSummary(developer: Doc<"developers"> | null) {
-  return developer ? { gitlabUserId: developer.gitlabUserId, username: developer.username ?? null, displayName: developer.displayName ?? null } : null;
-}
-
 // Median and worst claim wait and run time over outcome rows. Rows of jobs never claimed carry neither.
 function latencyOf(rows: Outcome[]) {
   const waits = rows.flatMap((row) => row.claimWaitMs === undefined ? [] : [row.claimWaitMs]);
@@ -62,23 +61,45 @@ function outcomesFor(provider: Provider, rows: Outcome[]) {
     validatorRejected += row.validatorRejected;
   }
   return {
-    provider, done: own.length, clean: own.filter((row) => row.clean).length, findings,
+    provider, done: own.length, clean: own.filter(postedNothing).length, findings,
     findingsTotal: findings.blocking + findings.should_fix + findings.nit + validatorRejected, validatorRejected, latency: latencyOf(own),
   };
 }
 
-// Queue health, policy flags, the last seven days of failures, and this month's review outcomes per provider.
+// Connected projects whose token GitLab rejected at the last check or whose expiry date has passed, so their reviews fail.
+// Few projects exist, so every token row is read.
+async function failingTokens(ctx: QueryCtx, now: number) {
+  const today = new Date(now).toISOString().slice(0, 10);
+  const failing = (await ctx.db.query("projectTokens").collect()).filter((token) => token.problem || (token.expiresAt !== null && token.expiresAt <= today));
+  const rows = await Promise.all(failing.map(async (token) => ({ path: (await ctx.db.get(token.projectId))?.path ?? null, problem: token.problem ?? "Token expired." })));
+  return rows.flatMap((row) => (row.path === null ? [] : [{ path: row.path, problem: row.problem }]));
+}
+
+async function inFlight(ctx: QueryCtx) {
+  const [queued, running, publishing] = await Promise.all([jobsWithStatus(ctx, "queued"), jobsWithStatus(ctx, "running"), jobsWithStatus(ctx, "publishing")]);
+  const eligible = queued.filter((job) => job.retryAt === undefined);
+  return {
+    stages: [queued, running, publishing],
+    summary: {
+      queued: queued.length, running: running.length, publishing: publishing.length,
+      oldestQueuedAt: eligible.length ? Math.min(...eligible.map((job) => job._creationTime)) : null,
+    },
+  };
+}
+
 export const overview = query({
-  args: adminAuth,
+  args: { ...adminAuth, includeQueue: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const now = Date.now();
     const settings = await loadSettings(ctx);
     const month = monthOf(now, settings.orgTimezone);
-    const [queued, running, publishing] = await Promise.all([jobsWithStatus(ctx, "queued"), jobsWithStatus(ctx, "running"), jobsWithStatus(ctx, "publishing")]);
+    const queue = args.includeQueue === false ? null : (await inFlight(ctx)).summary;
     const recentFailures = await ctx.db.query("reviewFailures").withIndex("by_at", (q) => q.gte("at", now - 7 * dayMs)).collect();
     const done = (await ctx.db.query("reviewOutcomes").withIndex("by_completed", (q) => q.gte("completedAt", now - 32 * dayMs)).collect())
       .filter((row) => monthOf(row.completedAt, settings.orgTimezone) === month);
+    const lastDone = await ctx.db.query("reviewOutcomes").withIndex("by_completed").order("desc").first();
+    const tokenProblems = await failingTokens(ctx, now);
     const deniedAtEnqueue = Object.fromEntries(denialGate.options.map((gate) => [gate, 0])) as Record<DenialGate, number>;
     let failed = 0;
     let denied = 0;
@@ -90,10 +111,10 @@ export const overview = query({
       else if (isDenialGate(failure.reason)) deniedAtEnqueue[failure.reason]++;
     }
     return {
-      now, month,
-      queue: { queued: queued.length, running: running.length, publishing: publishing.length,
-        oldestQueuedAt: queued.length ? Math.min(...queued.map((job) => job._creationTime)) : null },
+      now, month, queue,
       flags: { globalEnabled: settings.globalEnabled, maintenanceMode: maintenanceMode() },
+      lastCompletedAt: lastDone?.completedAt ?? null,
+      tokenProblems,
       last7Days: { failed, denied, noteFailed, deniedAtEnqueue },
       outcomes: providers.map((provider) => outcomesFor(provider, done)),
     };
@@ -126,7 +147,7 @@ async function failureDetail(ctx: QueryCtx, failure: Doc<"reviewFailures">, job:
 export const failures = query({
   args: { ...adminAuth, since: v.optional(v.number()), before: v.optional(v.number()), kind: v.optional(failureKind), limit: v.optional(v.number()), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const limit = Math.max(1, Math.min(Math.floor(args.limit ?? 50), failurePageLimit));
     const kind = args.kind;
     const scope = kind === undefined
@@ -169,9 +190,10 @@ async function queueRow(ctx: QueryCtx, job: Job) {
     previousReviewedSha: job.previousReviewedSha ?? null,
     project: project ? { path: project.path } : null,
     developer: developerSummary(developer),
-    createdAt: job._creationTime, claimedAt: job.claimedAt ?? null,
+    retryAt: job.retryAt ?? null, createdAt: job._creationTime, claimedAt: job.claimedAt ?? null,
     workerId: job.workerId ?? null, leaseGeneration: job.leaseGeneration ?? 0, leaseExpiresAt: job.leaseExpiresAt ?? null,
     phase: snapshot?.phase ?? null, lastActivityAt: snapshot?.lastActivityAt ?? null, model: snapshot?.model ?? null,
+    stageModels: job.stageModels ?? null,
     publication: { acknowledged: job.publicationAcks?.length ?? 0, total: savedResult(job)?.effects.length ?? null },
     findings, costUsd,
   };
@@ -181,19 +203,18 @@ async function queueRow(ctx: QueryCtx, job: Job) {
 export const queue = query({
   args: adminAuth,
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const age = (job: Job) => job.status === "queued" ? job._creationTime : job.claimedAt ?? job._creationTime;
-    const jobs = (await Promise.all(inFlightStatuses.map((status) => jobsWithStatus(ctx, status)))).flatMap((stage) => stage.sort((a, b) => age(a) - age(b)));
-    return { now: Date.now(), gitlabUrl: gitlabWebUrl(), rows: await Promise.all(jobs.map((job) => queueRow(ctx, job))) };
+    const { stages, summary } = await inFlight(ctx);
+    const jobs = stages.flatMap((stage) => stage.sort((a, b) => age(a) - age(b)));
+    const worker = await ctx.db.query("workers").withIndex("by_last_seen").order("desc").first();
+    return { now: Date.now(), workerLastSeenAt: worker?.lastSeenAt ?? null, gitlabUrl: gitlabWebUrl(), summary, rows: await Promise.all(jobs.map((job) => queueRow(ctx, job))) };
   },
 });
 
 const finishedStatus = literals(finishedStatuses);
 type FinishedStatus = (typeof finishedStatuses)[number];
-const reviewPageLimit = 200;
-
-// When a finished job ended: its completion time, or its creation time for a denial at claim, which never completes.
-const endedAt = (job: Job) => job.completedAt ?? job._creationTime;
+const reviewPageLimit = 100;
 
 // Every model that touched a job: the stage selections fixed at enqueue and the models the ledger reports, without alias prefixes.
 function modelsOf(job: Job, usage: Doc<"usageEvents">[]) {
@@ -201,20 +222,23 @@ function modelsOf(job: Job, usage: Doc<"usageEvents">[]) {
   return [...new Set([...selections, ...usage].map(modelIdOf))];
 }
 
-// Both newest-first reads of one finished status ended at or after `since`. Denials at claim and queued jobs superseded by a
-// push never set completedAt and sit outside any completedAt range, so the second read takes the rows without one by creation time.
-function finishedReads(ctx: QueryCtx, status: FinishedStatus, since: number) {
+// Both newest-first reads of one finished status ended at or after `since` and, when `until` is given, at or before it.
+// Denials at claim and queued jobs superseded by a push never set completedAt and sit outside any completedAt range, so the
+// second read takes the rows without one by creation time.
+function finishedReads(ctx: QueryCtx, status: FinishedStatus, since: number, until = Number.MAX_SAFE_INTEGER) {
   return {
-    completed: ctx.db.query("reviewJobs").withIndex("by_status_completed", (q) => q.eq("status", status).gte("completedAt", since)).order("desc"),
-    uncompleted: ctx.db.query("reviewJobs").withIndex("by_status_completed", (q) => q.eq("status", status).eq("completedAt", undefined).gte("_creationTime", since)).order("desc"),
+    completed: ctx.db.query("reviewJobs").withIndex("by_status_completed", (q) => q.eq("status", status).gte("completedAt", since).lte("completedAt", until)).order("desc"),
+    uncompleted: ctx.db.query("reviewJobs").withIndex("by_status_completed", (q) => q.eq("status", status).eq("completedAt", undefined).gte("_creationTime", since).lte("_creationTime", until)).order("desc"),
   };
 }
 
-// Newest jobs of one finished status in the window. `capped` means a read filled its limit, so older rows exist beyond the scan.
-async function finishedJobs(ctx: QueryCtx, status: FinishedStatus, since: number, limit: number) {
-  const reads = finishedReads(ctx, status, since);
+// Newest jobs of one finished status in the window. `cut` is the end time down to which the scan is complete when a read
+// filled its limit, so older rows exist beyond it; null when both reads reached the window's start.
+async function finishedJobs(ctx: QueryCtx, status: FinishedStatus, since: number, until: number | undefined, limit: number) {
+  const reads = finishedReads(ctx, status, since, until);
   const [completed, uncompleted] = await Promise.all([reads.completed.take(limit), reads.uncompleted.take(limit)]);
-  return { jobs: [...completed, ...uncompleted], capped: completed.length === limit || uncompleted.length === limit };
+  const cuts = [completed, uncompleted].flatMap((jobs) => { const last = jobs.at(-1); return jobs.length === limit && last ? [endedAt(last)] : []; });
+  return { jobs: [...completed, ...uncompleted], cut: cuts.length ? Math.max(...cuts) : null };
 }
 
 async function reviewRow(ctx: QueryCtx, job: Job, usage: Doc<"usageEvents">[], models: string[]) {
@@ -235,18 +259,22 @@ async function reviewRow(ctx: QueryCtx, job: Job, usage: Doc<"usageEvents">[], m
 // Finished reviews newest first, filtered by status, provider, model, and window. Each row joins project, budget owner, the verdict,
 // finding counts, every model that touched the job, and spend. `models` lists the models seen in the scanned window before the model
 // filter applies, for the filter itself. A call scans at most `limit` jobs per status and completion state, so `hasMore` also covers
-// rows beyond the scan.
+// rows beyond the scan. `nextUntil` is where the next call continues, whether or not a row matched the filters: a caller
+// reaches older history by passing it as `until`, an inclusive end time, and dropping the rows it already holds at that
+// time. Rows older than `nextUntil` are held back, because some scan has not reached them yet.
 export const reviews = query({
-  args: { ...adminAuth, since: v.optional(v.number()), statuses: v.optional(v.array(finishedStatus)), provider: v.optional(providerArg),
+  args: { ...adminAuth, since: v.optional(v.number()), until: v.optional(v.number()), statuses: v.optional(v.array(finishedStatus)), provider: v.optional(providerArg),
     models: v.optional(v.array(v.string())), limit: v.optional(v.number()) },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const limit = Math.max(1, Math.min(Math.floor(args.limit ?? 50), reviewPageLimit));
     const since = args.since ?? 0;
     const statuses = args.statuses?.length ? args.statuses : finishedStatuses;
-    const scans = await Promise.all(statuses.map((status) => finishedJobs(ctx, status, since, limit)));
+    const scans = await Promise.all(statuses.map((status) => finishedJobs(ctx, status, since, args.until, limit)));
+    const cuts = scans.flatMap((scan) => (scan.cut === null ? [] : [scan.cut]));
+    const cut = cuts.length ? Math.max(...cuts) : null;
     const scanned = scans.flatMap((scan) => scan.jobs)
-      .filter((job) => args.provider === undefined || job.provider === args.provider)
+      .filter((job) => (args.provider === undefined || job.provider === args.provider) && (cut === null || endedAt(job) >= cut))
       .sort((a, b) => endedAt(b) - endedAt(a));
     const withUsage = await Promise.all(scanned.map(async (job) => {
       const usage = await ctx.db.query("usageEvents").withIndex("by_job", (q) => q.eq("jobId", job._id)).collect();
@@ -254,22 +282,26 @@ export const reviews = query({
     }));
     const wanted = new Set(args.models ?? []);
     const matching = wanted.size ? withUsage.filter((entry) => entry.models.some((model) => wanted.has(model))) : withUsage;
-    const rows = await Promise.all(matching.slice(0, limit).map(({ job, usage, models }) => reviewRow(ctx, job, usage, models)));
+    const page = matching.slice(0, limit);
+    const last = page.at(-1);
+    const nextUntil = matching.length > limit && last ? endedAt(last.job) : cut;
+    const rows = await Promise.all(page.map(({ job, usage, models }) => reviewRow(ctx, job, usage, models)));
     return {
       now: Date.now(), gitlabUrl: gitlabWebUrl(), rows,
       models: [...new Set(withUsage.flatMap((entry) => entry.models))].sort(),
-      hasMore: matching.length > limit || scans.some((scan) => scan.capped),
+      hasMore: nextUntil !== null, nextUntil,
     };
   },
 });
 
 // Totals over every finished job admin.reviews would list for the window, statuses, and provider, without its limit, so the
 // numbers never depend on how many rows the page loaded. Done jobs come from their reviewOutcomes rows instead of the jobs, their
-// saved results, and their findings; spend joins each job's ledger rows. The model filter and the search box narrow only the table.
+// saved results, and their findings; spend sums each row's costMicroUsd, never the ledger, whose rows per job made the read
+// outgrow Convex's per-query limits. The model filter and the search box narrow only the table.
 export const reviewStats = query({
   args: { ...adminAuth, since: v.optional(v.number()), statuses: v.optional(v.array(finishedStatus)), provider: v.optional(providerArg) },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const since = args.since ?? 0;
     const statuses = args.statuses?.length ? args.statuses : finishedStatuses;
     const ownProvider = (row: { provider: Provider }) => args.provider === undefined || row.provider === args.provider;
@@ -280,24 +312,24 @@ export const reviewStats = query({
       const reads = finishedReads(ctx, status, since);
       return (await Promise.all([reads.completed.collect(), reads.uncompleted.collect()])).flat();
     }))).flat().filter(ownProvider);
-    const jobIds = [...outcomes.map((row) => row.jobId), ...others.map((job) => job._id)];
-    const costs = await Promise.all(jobIds.map((jobId) => usageOfJob(ctx, jobId)));
+    const costMicroUsd = [...outcomes, ...others].reduce((sum, row) => sum + (row.costMicroUsd ?? 0), 0);
     return {
-      reviews: jobIds.length, done: outcomes.length, failed: others.filter((job) => job.status === "failed").length,
-      clean: outcomes.filter((row) => row.clean).length,
+      reviews: outcomes.length + others.length, done: outcomes.length, failed: others.filter((job) => job.status === "failed").length,
+      clean: outcomes.filter(postedNothing).length,
       findings: outcomes.reduce((sum, row) => sum + row.findings.blocking + row.findings.should_fix + row.findings.nit, 0),
       runP50Ms: latencyOf(outcomes).runP50Ms,
-      costUsd: costs.reduce((sum, cost) => sum + cost, 0),
+      costUsd: usdOf(costMicroUsd),
     };
   },
 });
 
-// One job in full for the expanded review row: the published summary, every stored finding, the ledger rows per stage,
-// the merged diagnostic snapshot's phase and failure, and the job's transcripts without storage IDs. Null for an unknown job.
+// One job in full for the expanded review row: the job's own facts, the published summary, every stored finding, the ledger rows per stage,
+// the merged diagnostic snapshot's phase and failure, its run time, and the job's transcripts without storage IDs. Null
+// for an unknown job.
 export const review = query({
   args: { ...adminAuth, jobId: v.id("reviewJobs") },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const job = await ctx.db.get(args.jobId);
     if (!job) return null;
     const [findings, usage, snapshot, transcripts] = await Promise.all([
@@ -309,13 +341,21 @@ export const review = query({
     const result = savedResult(job);
     const summary = result?.effects.find((effect) => effect.kind === "summary");
     return {
+      // The job's own facts, so a page that opens a job without its Reviews row, such as Overview, shows the same ones.
+      job: {
+        status: job.status, headSha: job.headSha, previousReviewedSha: job.previousReviewedSha ?? null, triggeredBy: job.triggeredBy,
+        createdAt: job._creationTime, claimedAt: job.claimedAt ?? null, workerId: job.workerId ?? null, leaseGeneration: job.leaseGeneration ?? 0,
+        fredVersion: job.fredVersion ?? null, usageIncomplete: job.usageIncomplete ?? false,
+      },
       summary: summary?.kind === "summary" ? summary.body : null,
       findings: findings.map(({ _id, severity, status, file, line, oldLine, title, body, rejectReason, disposition }) =>
         ({ _id, severity, status, file, line: line ?? null, oldLine: oldLine ?? null, title, body, rejectReason: rejectReason ?? null, disposition: disposition ?? null })),
-      usage: usage.map((row) => ({ stage: row.stage, model: modelIdOf(row), inputTokens: row.inputTokens, cachedInputTokens: row.cachedInputTokens,
+      usage: usage.map((row) => ({ stage: row.stage, stageId: row.stageId ?? row.stage, model: modelIdOf(row), inputTokens: row.inputTokens, cachedInputTokens: row.cachedInputTokens,
         outputTokens: row.outputTokens, costUsd: row.costUsd, incomplete: row.incomplete ?? false })),
       usageIncompleteReason: job.usageIncompleteReason ?? null, usageConfirmedStages: job.usageConfirmedStages ?? [],
       phase: snapshot?.phase ?? null, failure: snapshot?.failure ?? null,
+      // How long the job ran, claim to completion. Null while it runs and for a job that ended without a claim.
+      runMs: job.claimedAt !== undefined && job.completedAt !== undefined ? job.completedAt - job.claimedAt : null,
       publication: { acknowledged: job.publicationAcks?.length ?? 0, total: result?.effects.length ?? null },
       collectTranscripts: job.collectTranscripts ?? false,
       transcripts: transcripts.map(({ _id, stage, leaseGeneration, outcome, model, effort, bytes, turns, toolCalls, durationMs, recordedAt, storageId, omitted }) =>
@@ -378,7 +418,8 @@ async function incompleteJobsInMonth(ctx: QueryCtx, month: string, timezone: str
   return jobs.filter((job) => job.firstUsageDay?.startsWith(month) || monthOf(job._creationTime, timezone) === month);
 }
 
-// One row per budget owner with a usageMonthly row or a flagged job in the month, highest spend first.
+// One row per budget owner with a usageMonthly row or a flagged job in the month, highest spend first. `budget` is the
+// month's recorded spend against the budget the owner has today, as `budgetBalance` reads it: budgets keep no history.
 async function developerTotals(ctx: QueryCtx, rows: Doc<"usageMonthly">[], defaultBudgetUsd: number, incomplete: Job[]) {
   const byDeveloper = new Map(rows.map((row) => [row.developerId, row]));
   const developerIds = new Set([...byDeveloper.keys(), ...incomplete.map((job) => job.developerId)]);
@@ -388,9 +429,11 @@ async function developerTotals(ctx: QueryCtx, rows: Doc<"usageMonthly">[], defau
       ctx.db.query("budgets").withIndex("by_developer", (q) => q.eq("developerId", developerId)).unique(),
     ]);
     const own = byDeveloper.get(developerId);
+    const costUsd = usdOf(own?.costMicroUsd ?? 0);
+    const budgetUsd = budget?.monthlyUsd ?? defaultBudgetUsd;
     return {
       developerId, gitlabUserId: developer?.gitlabUserId ?? null, username: developer?.username ?? null, displayName: developer?.displayName ?? null, blocked: developer?.blocked ?? false,
-      costUsd: usdOf(own?.costMicroUsd ?? 0), budgetUsd: budget?.monthlyUsd ?? defaultBudgetUsd, budgetOverride: budget !== null,
+      costUsd, budgetUsd, budgetOverride: budget !== null, budget: budgetBalance(costUsd, budgetUsd),
       reviews: own?.reviews ?? 0, incompleteJobs: incomplete.filter((job) => job.developerId === developerId).length,
     };
   }));
@@ -402,7 +445,7 @@ async function developerTotals(ctx: QueryCtx, rows: Doc<"usageMonthly">[], defau
 export const spend = query({
   args: { ...adminAuth, month: v.optional(v.string()) },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const now = Date.now();
     const settings = await loadSettings(ctx);
     const timezone = settings.orgTimezone;

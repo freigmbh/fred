@@ -3,12 +3,15 @@ import { ConvexError } from "convex/values";
 import { Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 import { describe, expect, it, vi } from "vitest";
-import { controllerCall, makeController } from "./controller";
+import { Controller, controllerCall, makeController } from "./controller";
 import { classifyFailure } from "./diagnostics/failure";
 import { makeDiagnosticRecorder } from "./diagnostics/recorder";
-import { fixtureJob } from "./testLayers";
+import { fixtureJob, testServices } from "./testLayers";
+import { localConvexUrl } from "./fixtures";
+import { worker } from "./worker";
 
 type Client = Parameters<typeof makeController>[0];
+const options = { url: localConvexUrl, workerSecret: "fixture-secret", workerId: "fixture-worker" };
 
 describe("controller queue notifications", () => {
   it.each([true, false])("wakes only on connection recovery or queue events (initially connected: %s)", (initiallyConnected) => {
@@ -37,7 +40,7 @@ describe("controller queue notifications", () => {
       action: vi.fn<Client["action"]>(),
     } satisfies Client;
     const wake = vi.fn();
-    const stop = Effect.runSync(makeController(client, "fixture-secret", "fixture-worker").watch(wake));
+    const stop = Effect.runSync(makeController(client, options).watch(wake));
     const notify = client.subscribeToConnectionState.mock.calls[0]![0];
     const updateState = (changes: Partial<typeof state>) => {
       state = { ...state, ...changes };
@@ -144,7 +147,7 @@ describe("controller request recovery", () => {
     const client = transport();
     const resolves: ((value: null) => void)[] = [];
     client.mutation.mockImplementation(() => new Promise<null>((resolve) => resolves.push(resolve)));
-    const controller = makeController(client, "test", "worker");
+    const controller = makeController(client, options);
     const recorders = [1, 2, 3, 4].map((leaseGeneration) => makeDiagnosticRecorder({
       leaseGeneration, journal: () => {}, send: controller.forJob({ ...fixtureJob, leaseGeneration }).recordDiagnostics,
     }));
@@ -167,7 +170,7 @@ describe("controller request recovery", () => {
 
   it("shortens the wait to the confirmed lease and uses renewed ownership for later operations", async () => {
     const client = transport();
-    const control = () => makeController(client, "test", "worker").forJob({ ...fixtureJob, leaseExpiresAt: 6_000 });
+    const control = () => makeController(client, options).forJob({ ...fixtureJob, leaseExpiresAt: 6_000 });
     await Effect.runPromise(Effect.gen(function* () {
       client.mutation.mockImplementation(() => new Promise<null>(() => {}));
       const fiber = yield* Effect.forkChild(control().saveResult("{}").pipe(Effect.flip));
@@ -185,16 +188,34 @@ describe("controller request recovery", () => {
     }).pipe(Effect.provide(TestClock.layer({}))));
   });
 
-  it("waits for a claim without a deadline", async () => {
-    const client = transport();
-    let resolve: (value: null) => void = () => {};
-    client.mutation.mockImplementation(() => new Promise<null>((settle) => { resolve = settle; }));
-    await Effect.runPromise(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(makeController(client, "test", "worker").claim());
-      yield* TestClock.adjust("1 hour");
-      expect(fiber.pollUnsafe()).toBeUndefined();
-      resolve(null);
-      expect(yield* Fiber.join(fiber)).toBeNull();
-    }).pipe(Effect.provide(TestClock.layer({}))));
+  it("retries an unanswered claim and checks for later work after an empty replay", async () => {
+    const requests: number[] = [];
+    let pending: AbortSignal | undefined;
+    const send: typeof fetch = async (_, init) => {
+      const { args } = JSON.parse(String(init?.body));
+      requests.push(args[0].requestId);
+      if (requests.length === 1) {
+        pending = init?.signal ?? undefined;
+        return new Promise(() => {});
+      }
+      return Response.json({ status: "success", value: requests.length === 3 ? fixtureJob : null });
+    };
+    const test = testServices();
+    const shutdown = new AbortController();
+    const controller = Controller.of({ ...test.controller, claim: makeController(transport(), { ...options, fetch: send }).claim });
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fiber = yield* Effect.forkScoped(worker(shutdown.signal).pipe(
+        Effect.provideService(Controller, controller), Effect.provide(test.layers),
+      ));
+      yield* TestClock.adjust("24 seconds");
+      expect(pending?.aborted).toBe(true);
+      expect(requests).toHaveLength(1);
+      yield* TestClock.adjust("1 second");
+      expect(requests[1]).toBe(requests[0]);
+      expect(requests[2]).toBeGreaterThan(requests[1]!);
+      shutdown.abort();
+      yield* Fiber.join(fiber);
+    })).pipe(Effect.provide(TestClock.layer({}))));
+    expect(test.calls.filter((call) => call === "complete")).toHaveLength(1);
   });
 });

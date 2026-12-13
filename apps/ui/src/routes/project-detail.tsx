@@ -1,135 +1,177 @@
 import { useAction, useMutation } from "convex/react";
+import { Link } from "@tanstack/react-router";
+import { ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
 import { useState, type FormEvent, type ReactNode } from "react";
-import { Box, BoxFooter, BoxHeading, PageTitle, Row } from "@/components/group";
-import { CallStatus, Status } from "@/components/marks";
-import { Badge } from "@/components/ui/badge";
+import { Box, BoxFooter, BoxHeading } from "@/components/group";
+import { CallStatus, Code, Status } from "@/components/marks";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { useAdminCall, type AdminCall } from "@/lib/admin";
+import { useAdminCall } from "@/lib/admin";
 import { api, type Projects } from "@/lib/api";
-import { projectName } from "@/lib/display";
-import { date, time } from "@/lib/format";
-import { botName, expiryText, pipelineValid, roleName, samePipeline, tokenHealth, type Pipeline, type ProjectRow } from "@/lib/projects";
-import { CatalogRow, ConnectBox, FirstPipelineBox, PipelineRows } from "./project-forms";
+import { projectName, projectNamespace } from "@/lib/display";
+import { ago, date, sentenceStart, time } from "@/lib/format";
+import { expiryText, pipelineValid, roleName, samePipeline, tokenHealth, type Pipeline, type ProjectRow } from "@/lib/projects";
+import { ConnectForm, PipelineHeading, PipelineRows } from "./project-forms";
 
 type Token = NonNullable<ProjectRow["token"]>;
 type OnConnected = (path: string, notice: string) => void;
 
-// The selected project: title row with Check and Connect another, then its Token, Review pipeline, and Transcripts boxes.
-export function ProjectDetail({ project, data, notice, onConnected, onConnectAnother }: {
-  project: ProjectRow; data: Projects; notice: string; onConnected: OnConnected; onConnectAnother: () => void;
-}) {
+// The title row of the pane beside the project list, under the page's own title: the project's name or the form's, one
+// muted fact under it, actions at the right. The name is as tall as the list's first group label, so both columns start
+// on one line.
+function PaneTitle({ title, fact, children }: { title: ReactNode; fact?: ReactNode; children?: ReactNode }) {
+  return (
+    <header className="mb-5 flex flex-wrap items-start gap-x-4 gap-y-2">
+      <div className="min-w-0">
+        <h2 className="truncate text-[1.0625rem] leading-8 font-semibold tracking-tight">{title}</h2>
+        {fact ? <p className="text-muted-foreground">{fact}</p> : null}
+      </div>
+      {children ? <div className="ml-auto flex min-h-8 flex-wrap items-center gap-2">{children}</div> : null}
+    </header>
+  );
+}
+
+// The selected project: title row with its GitLab link, then its Token and Review pipeline boxes, then one Settings box for
+// transcript collection, size labels, and disconnecting. A project
+// without a token, or one whose token is being replaced, shows the connect form in the Token box's place.
+export function ProjectDetail({ project, data, notice, onConnected }: { project: ProjectRow; data: Projects; notice: string; onConnected: OnConnected }) {
   const [replacing, setReplacing] = useState(false);
-  const tokenCall = useAdminCall();
   const { token } = project;
+  const saved = project.stageModels;
+  const connected = (path: string, text: string) => { setReplacing(false); onConnected(path, text); };
   return (
     <>
-      <PageTitle title={projectName(project.path)} fact={project.path}>
+      <PaneTitle title={<span className="max-md:sr-only"><span className="font-normal text-muted-foreground">{projectNamespace(project.path) ? `${projectNamespace(project.path)}/` : ""}</span>{projectName(project.path)}</span>}
+        fact={project.lastReviewAt === null ? "No review yet" : (
+          <>Last review {ago(project.lastReviewAt, data.now)}<Link to="/reviews" search={{ q: project.path }} className="ml-3 inline-flex items-center gap-0.5 rounded-sm text-link underline-offset-2 hover:underline">Show reviews<ChevronRightIcon className="size-3.5" aria-hidden /></Link></>
+        )}>
         <Notice text={notice} />
-        {token ? <CheckButton project={project} call={tokenCall} /> : null}
-        <Button onClick={onConnectAnother}>Connect another</Button>
-      </PageTitle>
-      <TokenAndPipeline target={project} data={data}
-        tokenBox={token && !replacing ? <TokenBox project={project} token={token} now={data.now} call={tokenCall} onReplace={() => setReplacing(true)} /> : null}
-        onConnected={(path, text) => { setReplacing(false); onConnected(path, text); }}
-        onCancel={token ? () => setReplacing(false) : undefined} />
-      <BoxHeading title="Transcripts" className="mt-5" />
-      <TranscriptBox project={project} />
+        {data.gitlabUrl ? (
+          <Button variant="outline" className="max-md:hidden" render={<a href={`${data.gitlabUrl}/${project.path}`} target="_blank" rel="noopener noreferrer" />}>
+            Open in GitLab<ExternalLinkIcon data-icon="inline-end" />
+          </Button>
+        ) : null}
+      </PaneTitle>
+      {token || saved ? <BoxHeading title="GitLab token" /> : null}
+      {token && !replacing
+        ? <TokenBox project={project} token={token} now={data.now} onReplace={() => setReplacing(true)} />
+        : <ConnectForm target={project} data={data} withPipeline={!saved} onConnected={connected} onCancel={token ? () => setReplacing(false) : undefined} />}
+      {saved ? (
+        <>
+          <PipelineHeading />
+          <PipelineEditor key={`${project.projectId}:${project.pipelineRevision}`} project={project} pipeline={saved} data={data} />
+        </>
+      ) : null}
+      {token ? <><BoxHeading title="Settings" className="mt-8" /><Box><TranscriptSetting project={project} /><SizeLabelSetting project={project} /><DisconnectSetting project={project} /></Box></> : null}
     </>
   );
 }
 
-// The right pane for a project FRED has not seen yet: the connect form and the first pipeline under their own title.
-export function NewProject({ data, notice, onConnected }: { data: Projects; notice: string; onConnected: OnConnected }) {
+// The right pane for a project FRED has not seen yet: one box with the token, the first pipeline, and Connect. `onCancel`
+// leaves the form for a project, when there is one to go back to.
+export function NewProject({ data, notice, onConnected, onCancel }: { data: Projects; notice: string; onConnected: OnConnected; onCancel: (() => void) | undefined }) {
   return (
     <>
-      <PageTitle title="Connect a project" fact={`A GitLab project access token named ${botName}`}><Notice text={notice} /></PageTitle>
-      <TokenAndPipeline target={null} data={data} tokenBox={null} onConnected={onConnected} />
+      <PaneTitle title="Connect a project" fact="Connect with a project access token. FRED posts as the project's bot.">{notice ? <Notice text={notice} /> : null}</PaneTitle>
+      <ConnectForm target={null} data={data} withPipeline onConnected={onConnected} onCancel={onCancel} />
     </>
   );
 }
 
 function Notice({ text }: { text: string }) {
-  return text ? <span className="text-brand" role="status">{text}</span> : null;
+  return text ? <span className="text-link" role="status">{text}</span> : null;
 }
 
-// The Token box and the Review pipeline box. The Token box is `tokenBox`, or the connect form when that is null; `target` is
-// null for a project FRED has not seen, and `onCancel` is present while replacing a token that still works. Without a saved
-// pipeline, the pipeline box edits the first pipeline, which the connect sends with the token.
-function TokenAndPipeline({ target, data, tokenBox, onConnected, onCancel }: {
-  target: ProjectRow | null; data: Projects; tokenBox: ReactNode; onConnected: OnConnected; onCancel?: (() => void) | undefined;
-}) {
-  const [firstPipeline, setFirstPipeline] = useState<Pipeline>(data.defaultPipeline);
-  const connect = useAdminCall();
-  const saved = target?.stageModels ?? null;
-  return (
-    <>
-      <BoxHeading title="Token" />
-      {tokenBox ?? <ConnectBox target={target} data={data} pipeline={saved ? null : firstPipeline} call={connect} onConnected={onConnected} onCancel={onCancel} />}
-      <BoxHeading title="Review pipeline" className="mt-5" />
-      {target && saved
-        ? <PipelineEditor key={`${target.projectId}:${target.pipelineRevision}`} project={target} pipeline={saved} data={data} />
-        : <FirstPipelineBox pipeline={firstPipeline} data={data} connecting={connect.busy} onChange={setFirstPipeline} />}
-    </>
-  );
-}
-
-// Rechecks the token with GitLab now. Its outcome shows next to the Token box's actions through the shared `call`.
-function CheckButton({ project, call }: { project: ProjectRow; call: AdminCall }) {
-  const checkProject = useAction(api.admin.checkProject);
-  const check = () => call.run(async (adminSecret) => {
-    const result = await checkProject({ adminSecret, projectId: project.projectId });
-    return result.problem ? "Problem found" : "Token works";
-  }, "Check failed");
-  return <Button variant="outline" disabled={call.busy} onClick={() => void check()}>{call.busy ? "Checking…" : "Check"}</Button>;
-}
-
-// A connected token's details with Replace and Disconnect. `call` carries the outcome of Check and Disconnect.
-function TokenBox({ project, token, now, call, onReplace }: { project: ProjectRow; token: Token; now: number; call: AdminCall; onReplace: () => void }) {
+// A connected token: its state leads, with what to do about it under it and Replace token beside it, the primary action
+// while the token fails. The token's routine facts follow as one quiet row; "Check now" beside the last check asks GitLab
+// again and says what it found.
+function TokenBox({ project, token, now, onReplace }: { project: ProjectRow; token: Token; now: number; onReplace: () => void }) {
   const health = tokenHealth(token, now);
+  const call = useAdminCall();
+  const checkProject = useAction(api.admin.checkProject);
+  const check = () => call.run(async (credential) => {
+    const result = await checkProject({ credential, projectId: project.projectId });
+    return result.problem ? "Problem found" : "Token is valid";
+  }, "Check failed");
+  const checked = (
+    <span className="inline-flex flex-wrap items-baseline gap-x-3">
+      {time(token.checkedAt)}
+      <button type="button" disabled={call.busy} onClick={() => void check()} className="relative rounded-sm text-link underline-offset-2 after:absolute after:inset-x-0 after:-inset-y-3 hover:underline disabled:text-muted-foreground disabled:no-underline">{call.busy ? "Checking…" : "Check now"}</button>
+      <CallStatus call={call} />
+    </span>
+  );
   return (
     <Box>
-      <Row label="Status" sub={health.fix ? <span className={health.tone === "bad" ? "text-bordeaux" : "text-warning"} role={health.tone === "bad" ? "alert" : undefined}>{health.fix}</span> : undefined}
-        action={<TokenActions project={project} call={call} onReplace={onReplace} />}>
-        <Status tone={health.tone}>{health.state}</Status>
-      </Row>
-      <Row label="Bot" sub={`Project access token "${token.name}" · ${roleName(token.accessLevel)}`}>@{token.botUsername}</Row>
-      <Row label="Expiry" sub={token.expiresAt ? date(token.expiresAt) : undefined}>{expiryText(token.expiresAt, now)}</Row>
-      <Row label="Last checked">{time(token.checkedAt)}</Row>
-      <Row label="Scopes"><span className="flex flex-wrap gap-1">{token.scopes.map((scope) => <Badge key={scope} variant="secondary">{scope}</Badge>)}</span></Row>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3 px-4 py-3">
+        <div className="min-w-0 flex-1 basis-64">
+          <Status tone={health.tone} className="text-[0.9375rem] font-semibold">{health.state}</Status>
+          <p className="mt-0.5 pl-3.5 text-pretty" role={health.tone === "bad" ? "alert" : undefined}>
+            {health.fix ?? <span className="text-muted-foreground">{token.expiresAt ? `${sentenceStart(expiryText(token.expiresAt, now))}, on ${date(token.expiresAt)}` : "No expiry"}</span>}
+          </p>
+        </div>
+        <Button variant={health.tone === "ok" ? "outline" : "default"} className="max-sm:w-full" disabled={call.busy} onClick={onReplace}>Replace token</Button>
+      </div>
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 py-3 text-xs lg:grid-cols-[1fr_1fr_1fr_1.4fr]">
+        {([["Bot", `@${token.botUsername}`], ["Token name", <Code>{token.name}</Code>], ["Role and scope", `${roleName(token.accessLevel)}, ${token.scopes.join(", ")}`], ["Last checked", checked]] as const).map(([label, value]) => (
+          <div key={label} className="min-w-0"><dt className="text-muted-foreground">{label}</dt><dd className="mt-0.5 text-sm [overflow-wrap:anywhere]">{value}</dd></div>
+        ))}
+      </dl>
     </Box>
   );
 }
 
-// Replace and two-step Disconnect, with the outcome of the last Check or Disconnect before them. A successful disconnect
-// needs no message: the project shows its connect form.
-function TokenActions({ project, call, onReplace }: { project: ProjectRow; call: AdminCall; onReplace: () => void }) {
-  const disconnectProject = useMutation(api.admin.disconnectProject);
-  const [confirming, setConfirming] = useState(false);
-  const disconnect = () => call.run(async (adminSecret) => {
-    await disconnectProject({ adminSecret, projectId: project.projectId });
+// The Settings row for size labels. Switching on creates the fred-size:: labels in GitLab first, so a refused token shows its
+// problem here and the switch stays off.
+function SizeLabelSetting({ project }: { project: ProjectRow }) {
+  const setSizeLabels = useAction(api.admin.setSizeLabels);
+  const call = useAdminCall();
+  const labelling = project.sizeLabels;
+  const toggle = (enabled: boolean) => call.run(async (credential) => {
+    await setSizeLabels({ credential, projectId: project.projectId, enabled });
     return "";
-  }, "Disconnect failed");
+  }, "Switch failed");
   return (
-    <>
+    <div className="flex items-center gap-4 px-4 py-3">
+      <div className="min-w-0 flex-1">
+        <label htmlFor={`${project.projectId}-size-labels`} className="font-medium">Size labels</label>
+        <p className="text-xs text-muted-foreground">Labels each MR XS to XXL by changed lines of code, without tests, docs, and lockfiles. Applies from each MR's next open, push, or retarget.</p>
+      </div>
       <CallStatus call={call} />
-      {confirming ? (
-        <>
-          <Button variant="outline" disabled={call.busy} onClick={() => setConfirming(false)}>Keep</Button>
-          <Button variant="destructive" disabled={call.busy} onClick={() => void disconnect()}>Confirm disconnect</Button>
-        </>
-      ) : (
-        <>
-          <Button variant="outline" disabled={call.busy} onClick={onReplace}>Replace…</Button>
-          <Button variant="destructive" disabled={call.busy} onClick={() => setConfirming(true)}>Disconnect…</Button>
-        </>
-      )}
-    </>
+      {labelling ? <Status tone="ok" className="text-xs">On</Status> : null}
+      <Switch id={`${project.projectId}-size-labels`} checked={labelling} disabled={call.busy} onCheckedChange={(enabled) => void toggle(enabled)} />
+    </div>
   );
 }
 
-// Edits the saved pipeline. Key it by project and pipelineRevision so the draft resets after each save. A failed save keeps
-// the edits; a stale revision is refused by the controller and reported.
+// The project's one destructive action, the last row of the Settings box, confirmed in place. A successful disconnect
+// needs no message: the project shows its connect form.
+function DisconnectSetting({ project }: { project: ProjectRow }) {
+  const disconnectProject = useMutation(api.admin.disconnectProject);
+  const call = useAdminCall();
+  const [confirming, setConfirming] = useState(false);
+  const disconnect = () => call.run(async (credential) => {
+    await disconnectProject({ credential, projectId: project.projectId });
+    return "";
+  }, "Disconnect failed");
+  return (
+    <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <p className="font-medium">Disconnect project</p>
+          <p className="text-xs text-balance text-muted-foreground">{confirming ? `FRED stops reviewing ${project.path} until a new token is connected.` : "Removes the stored token. History stays."}</p>
+        </div>
+        <CallStatus call={call} />
+        {confirming ? (
+          <>
+            <Button variant="outline" disabled={call.busy} onClick={() => setConfirming(false)}>Keep</Button>
+            <Button variant="destructive" disabled={call.busy} onClick={() => void disconnect()}>Disconnect</Button>
+          </>
+        ) : <Button variant="outline" className="text-bordeaux hover:text-bordeaux" disabled={call.busy} onClick={() => setConfirming(true)}>Disconnect…</Button>}
+    </div>
+  );
+}
+
+// Edits the saved pipeline. Key it by project and pipelineRevision so the draft resets after each save. The footer appears
+// with unsaved changes or an outcome. A failed save keeps the edits; a stale revision is refused by the controller and reported.
 function PipelineEditor({ project, pipeline, data }: { project: ProjectRow; pipeline: Pipeline; data: Projects }) {
   const savePipeline = useMutation(api.admin.savePipeline);
   const call = useAdminCall();
@@ -139,8 +181,8 @@ function PipelineEditor({ project, pipeline, data }: { project: ProjectRow; pipe
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!changed || !valid) return;
-    await call.run(async (adminSecret) => {
-      await savePipeline({ adminSecret, projectId: project.projectId, stageModels: draft, expectedRevision: project.pipelineRevision });
+    await call.run(async (credential) => {
+      await savePipeline({ credential, projectId: project.projectId, stageModels: draft, expectedRevision: project.pipelineRevision });
       return "Saved";
     }, "Save failed. Your edits are kept.");
   }
@@ -148,48 +190,48 @@ function PipelineEditor({ project, pipeline, data }: { project: ProjectRow; pipe
     <form onSubmit={save}>
       <Box>
         <fieldset disabled={call.busy} className="min-w-0 divide-y"><legend className="sr-only">Review pipeline of {project.path}</legend>
-          <PipelineRows idPrefix={project.projectId} pipeline={draft} catalog={data.catalog} onChange={(next) => { setDraft(next); call.reset(); }} />
+          <PipelineRows idPrefix={project.projectId} pipeline={draft} data={data} onChange={(next) => { setDraft(next); call.reset(); }} />
         </fieldset>
-        <CatalogRow data={data} />
-        <BoxFooter status={<CallStatus call={call} />}>
-          <Button type="button" variant="ghost" disabled={!changed || call.busy} onClick={() => { setDraft(pipeline); call.reset(); }}>Reset</Button>
-          <Button type="submit" disabled={!changed || !valid || call.busy}>Save pipeline</Button>
-        </BoxFooter>
+        {changed || call.error || call.message ? (
+          <BoxFooter status={changed ? <span className="text-muted-foreground">{call.error ? <CallStatus call={call} /> : "Unsaved. Applies to newly queued reviews."}</span> : <CallStatus call={call} />}>
+            {changed ? <Button type="button" variant="ghost" disabled={call.busy} onClick={() => { setDraft(pipeline); call.reset(); }}>Reset</Button> : null}
+            {changed ? <Button type="submit" disabled={!valid || call.busy}>Save pipeline</Button> : null}
+          </BoxFooter>
+        ) : null}
       </Box>
     </form>
   );
 }
 
-// The project's transcript collection switch. Switching on asks for confirmation first, because transcripts hold source code.
-function TranscriptBox({ project }: { project: ProjectRow }) {
+// The Settings row for transcript collection. Switching on asks for confirmation first, in a footer under the row, because
+// transcripts hold source code.
+function TranscriptSetting({ project }: { project: ProjectRow }) {
   const setCollection = useMutation(api.admin.setTranscriptCollection);
   const call = useAdminCall();
   const [confirming, setConfirming] = useState(false);
   const collecting = project.collectTranscripts;
-  const toggle = (enabled: boolean) => call.run(async (adminSecret) => {
-    await setCollection({ adminSecret, projectId: project.projectId, enabled });
+  const toggle = (enabled: boolean) => call.run(async (credential) => {
+    await setCollection({ credential, projectId: project.projectId, enabled });
     setConfirming(false);
     return "";
   }, "Switch failed");
   return (
-    <Box>
-      <Row label="Collect"
-        sub={confirming
-          ? <span className="text-warning">Transcripts hold the source code, diffs, and discussions the agent read. Tell the project's team before you switch on.</span>
-          : "Each stage's full model conversation · applies to reviews queued from now on · download under Reviews"}
-        action={<>
-          <CallStatus call={call} />
-          {confirming ? (
-            <>
-              <Button variant="outline" disabled={call.busy} onClick={() => setConfirming(false)}>Keep off</Button>
-              <Button disabled={call.busy} onClick={() => void toggle(true)}>Confirm collect</Button>
-            </>
-          ) : (
-            <Switch aria-label="Collect transcripts" checked={collecting} disabled={call.busy} onCheckedChange={(enabled) => enabled ? setConfirming(true) : void toggle(false)} />
-          )}
-        </>}>
-        {collecting ? <Status tone="ok">Collecting</Status> : "Off"}
-      </Row>
-    </Box>
+    <>
+      <div className="flex items-center gap-4 px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <label htmlFor={`${project.projectId}-transcripts`} className="font-medium">Collect transcripts</label>
+          <p className="text-xs text-muted-foreground">Applies to newly queued reviews. Transcripts contain source code.</p>
+        </div>
+        <CallStatus call={call} />
+        {collecting ? <Status tone="ok" className="text-xs">On</Status> : null}
+        <Switch id={`${project.projectId}-transcripts`} checked={collecting} disabled={call.busy || confirming} onCheckedChange={(enabled) => enabled ? setConfirming(true) : void toggle(false)} />
+      </div>
+      {confirming ? (
+        <BoxFooter status={<span className="text-warning">Transcripts hold the source code, diffs, and discussions the agent read. Tell the project's team before you switch on.</span>}>
+          <Button variant="outline" disabled={call.busy} onClick={() => setConfirming(false)}>Keep off</Button>
+          <Button disabled={call.busy} onClick={() => void toggle(true)}>Collect transcripts</Button>
+        </BoxFooter>
+      ) : null}
+    </>
   );
 }

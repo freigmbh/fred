@@ -3,9 +3,9 @@ import { denialGate } from "./jobs";
 import { modelEffort } from "./models";
 import { failureDetailLimit } from "./redaction";
 
-const diagnosticPhase = z.enum(["webhook", "queue", "context", "checkout", "instructions", "detect", "validate", "save", "publish", "complete"]);
+const diagnosticPhase = z.enum(["webhook", "queue", "context", "checkout", "instructions", "detect", "validate", "save", "publish", "complete", "size_label"]);
 const failureCategory = z.enum(["authentication", "quota", "rate_limit", "invalid_request", "configuration", "process", "transport", "output", "timeout", "controller", "gitlab", "sandbox", "checkout", "provider", "unexpected"]);
-export const controllerOperation = z.enum(["jobs:claim", "jobs:listQueued", "jobs:heartbeat", "jobs:previousFindings", "jobs:saveResult", "jobs:ackPublication", "jobs:complete", "jobs:supersede", "jobs:skip", "jobs:fail", "jobs:interruptAnalysis", "jobs:recordUsage", "jobs:confirmUsage", "jobs:markUsageIncomplete", "diagnostics:record", "transcripts:store", "findingCommands:heartbeat", "findingCommands:context", "findingCommands:reconcileSummary", "findingCommands:prepare", "findingCommands:acknowledge", "findingCommands:fail"]);
+export const controllerOperation = z.enum(["jobs:claim", "jobs:reportPresence", "jobs:listQueued", "jobs:heartbeat", "jobs:previousFindings", "jobs:saveResult", "jobs:ackPublication", "jobs:complete", "jobs:supersede", "jobs:skip", "jobs:fail", "jobs:interruptAnalysis", "jobs:recordUsage", "jobs:confirmUsage", "jobs:markUsageIncomplete", "diagnostics:record", "transcripts:store", "findingCommands:heartbeat", "findingCommands:context", "findingCommands:reconcileSummary", "findingCommands:prepare", "findingCommands:acknowledge", "findingCommands:fail"]);
 const controllerFailure = z.object({
   operation: controllerOperation,
   reason: z.enum(["timeout", "disconnected", "rejected", "lease_lost"]),
@@ -35,7 +35,8 @@ export const diagnosticFailure = z.object({
   controller: controllerFailure.optional(),
   request: diagnosticRequest.optional(),
   category: failureCategory,
-  code: z.enum(["ENOENT", "EACCES", "ENOEXEC", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "ETIMEDOUT", "EPIPE", "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "invalid_api_key", "insufficient_quota", "invalid_schema", "invalid_model", "unknown_option", "missing_result", "invalid_result", "missing_provider_key", "diff_recovery_failed", "review_input_too_large"]).optional(),
+  retryAfterAt: z.number().int().nonnegative().optional(),
+  code: z.enum(["ENOENT", "EACCES", "ENOEXEC", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "ETIMEDOUT", "EPIPE", "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "invalid_api_key", "insufficient_quota", "invalid_schema", "invalid_model", "unknown_option", "missing_result", "invalid_result", "missing_provider_key", "diff_recovery_failed", "review_input_too_large", "target_checkout_failed"]).optional(),
   httpStatus: z.number().int().min(100).max(599).optional(),
   exitCode: z.number().int().min(-1).max(255).optional(),
   signal: z.enum(["SIGTERM", "SIGKILL", "SIGABRT", "SIGSEGV", "SIGINT", "SIGPIPE", "SIGBUS", "SIGILL"]).optional(),
@@ -49,9 +50,9 @@ export const diagnosticEvent = z.object({
   at: z.number().int().nonnegative(),
   sequence: z.number().int().nonnegative().optional(),
   durationMs: z.number().int().nonnegative().optional(),
-  tool: z.enum(["read", "read_diff", "list_diffs", "glob", "grep", "list_skills", "load_skill", "denied"]).optional(),
+  tool: z.enum(["read", "read_instruction", "read_diff", "list_diffs", "list_findings", "read_finding", "glob", "grep", "list_skills", "load_skill", "denied"]).optional(),
   outcome: z.enum(["success", "failure", "pending", "sent", "ignored", "retry", "recovered"]).optional(),
-  reason: z.enum([...denialGate.options, "no_trigger", "unconfigured", "retired_bot", "unsupported_event", "invalid_payload", "unauthorized", "duplicate_delivery", "duplicate_review", "lease_expired", "new_head", "unchanged", "controller_unavailable", "worker_stopped"]).optional(),
+  reason: z.enum([...denialGate.options, "no_trigger", "unconfigured", "retired_bot", "unsupported_event", "invalid_payload", "unauthorized", "duplicate_delivery", "duplicate_review", "lease_expired", "new_head", "review_outdated", "unchanged", "controller_unavailable", "worker_stopped", "not_open", "size_labels_off"]).optional(),
   effect: z.enum(["summary", "finding", "resolve", "label"]).optional(),
   effectIndex: z.number().int().nonnegative().optional(),
   httpStatus: z.number().int().min(100).max(599).optional(),
@@ -118,6 +119,7 @@ const categorySummaries = {
 
 // Failures FRED detects itself. Their summary is the whole text; no upstream detail adds to it.
 const completeSummaries: Partial<Record<NonNullable<StoredDiagnosticFailure["code"]>, string>> = {
+  target_checkout_failed: "FRED could not fetch the target commit for review instructions. Check repository access and request a new review.",
   diff_recovery_failed: "GitLab diff recovery failed; complete review input could not be verified",
   review_input_too_large: "Review input exceeds FRED's initial prompt limit; repository instructions or review metadata could not fit",
 };

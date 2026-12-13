@@ -18,8 +18,8 @@ const input = (findings: PreviousFinding[]) => ({ jobId: fixtureJob._id, botUser
 describe("finding lifecycle summaries", () => {
   it("links earlier actionable findings even when no new findings were raised", async () => {
     const result = await Effect.runPromise(buildResult(input([previous(), previous({ _id: "nit" as Id<"findings">, severity: "nit" })])));
-    expect(result.effects[0]).toMatchObject({ kind: "summary", body: expect.stringContaining("1 earlier actionable findings remain") });
-    expect(result.effects[0]).toMatchObject({ body: expect.stringContaining("#note_22") });
+    expect(result.effects[0]).toMatchObject({ kind: "summary", body: expect.stringContaining("🟠 1 should fix\n\n- 🟠 [Concern](") });
+    expect(result.effects[0]).toMatchObject({ body: expect.stringContaining("#note_22) · from an earlier review") });
     expect(result.effects.at(-1)).toMatchObject({ label: "fred-review::findings" });
   });
 
@@ -33,7 +33,7 @@ describe("finding lifecycle summaries", () => {
   it.each(["fixed", "dismissed", "retracted"] as const)("%s findings and nits do not prevent clean", async (disposition) => {
     const result = await Effect.runPromise(buildResult(input([previous({ disposition }), previous({ _id: "nit" as Id<"findings">, severity: "nit" })])));
     expect(result.effects.at(-1)).toMatchObject({ label: "fred-review::clean" });
-    expect(result.effects[0]).toMatchObject({ body: expect.stringContaining("0 earlier actionable findings remain") });
+    expect(result.effects[0]).toMatchObject({ body: expect.stringMatching(/^\*\*FRED review\*\* · ✅ no findings\n\n<sub>/) });
   });
 
   it("summary-only retractions publish their reason and undo reference without a false fixed message", async () => {

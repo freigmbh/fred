@@ -1,5 +1,6 @@
+import { CheckCircle2Icon, ChevronRightIcon, ShieldAlertIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Box, BoxFooter, BoxHeading, Page, PageLoading, PageTitle, Row, Section, Tile, Tiles } from "@/components/group";
+import { Box, BoxFooter, Page, PageLoading, PageTitle, Row, Section, Tile, Tiles } from "@/components/group";
 import { Empty, Status } from "@/components/marks";
 import { Button } from "@/components/ui/button";
 import { Progress as ProgressRoot, ProgressLabel } from "@/components/ui/progress";
@@ -7,34 +8,37 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useAdminQuery } from "@/lib/admin";
 import { api } from "@/lib/api";
 import { attempts, useDataExport, type ExportState, type Progress, type RunningPhase, type StoppedAt } from "@/lib/data-export";
-import { count, duration, fileSize } from "@/lib/format";
+import { exportGroups } from "@/lib/export-groups";
+import { count, duration, fileSize, none, sentenceStart, time } from "@/lib/format";
 
 type Exporter = ReturnType<typeof useDataExport>;
 type TableProgress = Progress["tables"][number];
 
-const warning = "Contains source code from reviewed MRs and developer names, usernames, and GitLab IDs. Store it like the repositories themselves.";
+const warning = "Contains source code and developer identities. Protect it like the repositories.";
 
 export function Export() {
   const manifest = useAdminQuery(api.admin.exportManifest, {});
   const exporter = useDataExport(manifest);
   const elapsed = useElapsed(exporter);
   const aside = usePanelFocus(exporter.state);
-  if (!manifest) return <PageLoading />;
+  if (!manifest) return <PageLoading title="Export" />;
   const { state } = exporter;
   const tables = state.phase === "idle" ? manifest.tables.map((name) => ({ name, status: "waiting" as const, pages: 0, rows: 0, bytes: 0 })) : state.progress.tables;
   const files = state.phase === "idle" || state.progress.files.total === null ? null : state.progress.files.total - state.progress.files.missing;
   return (
     <Page>
-      <PageTitle title="Export" fact={`${tables.length} ${tables.length === 1 ? "table" : "tables"} · one zip`} />
-      <Box><ExportStats state={state} tableCount={tables.length} elapsed={elapsed} /></Box>
-      <div className="items-start gap-x-4 lg:flex">
-        <Section title={`Tables · ${tables.length}`} className="lg:min-w-0 lg:flex-1">
-          <TablesTable tables={tables} reason={state.phase === "failed" ? state.reason : null} />
-        </Section>
-        <section ref={aside} className="mt-4 lg:sticky lg:top-5 lg:w-95 lg:shrink-0">
+      <PageTitle title="Export" fact="Download all review history and configuration. Access tokens are left out." />
+      <div className="max-w-[52rem]">
+        {state.phase === "idle" || state.phase === "done" ? null : <Box className="mb-8"><ExportStats state={state} tableCount={tables.length} elapsed={elapsed} /></Box>}
+        <section ref={aside} className="min-w-0">
           <p role="status" aria-live="polite" className="sr-only">{announcement(state)}</p>
-          <ExportPanel exporter={exporter} tableCount={tables.length} elapsed={elapsed} files={files} />
+          <ExportPanel exporter={exporter} tables={tables} elapsed={elapsed} files={files} />
         </section>
+        {state.phase === "idle" || state.phase === "done" ? null : (
+          <Section title={`Tables (${tables.length})`}>
+            <TablesTable tables={tables} reason={state.phase === "failed" ? state.reason : null} />
+          </Section>
+        )}
       </div>
     </Page>
   );
@@ -62,7 +66,7 @@ function announcement(state: ExportState) {
     case "files": return "Tables read. Downloading transcript files.";
     case "zipping": return "Building the zip.";
     case "failed": return `Export stopped at ${stoppedLabel(state.stoppedAt)}: ${state.reason}. What was read is kept; retry or discard.`;
-    case "done": return state.archive ? `Export saved as ${state.archive.fileName}.` : "Nothing to export yet. FRED has not stored a review.";
+    case "done": return state.archive ? `Export ready. The browser was asked to save ${state.archive.fileName}.` : "Nothing to export yet. FRED has not stored a review.";
   }
 }
 
@@ -87,11 +91,8 @@ function totals({ tables, files }: Progress) {
   };
 }
 
-function ExportStats({ state, tableCount, elapsed }: { state: ExportState; tableCount: number; elapsed: number | null }) {
-  if (state.phase === "idle") {
-    const value = tableCount === 0 ? "0" : "·";
-    return <StatStrip tables={value} rows={value} files={value} fetched="·" />;
-  }
+// Progress of a started export. An idle export has no numbers yet, so the page leaves this strip out.
+function ExportStats({ state, tableCount, elapsed }: { state: Exclude<ExportState, { phase: "idle" }>; tableCount: number; elapsed: number | null }) {
   const { files } = state.progress;
   const { tablesDone, rows, bytes } = totals(state.progress);
   return (
@@ -100,7 +101,7 @@ function ExportStats({ state, tableCount, elapsed }: { state: ExportState; table
       rows={state.phase === "failed" ? `${count(rows)} kept` : count(rows)}
       files={files.total === null ? "waiting" : `${count(files.fetched)} / ${count(files.total)}`}
       filesSub={files.missing ? `${count(files.missing)} deleted during export` : undefined}
-      fetched={`${fileSize(bytes)} · ${duration(elapsed)}`}
+      fetched={`${fileSize(bytes)} in ${duration(elapsed)}`}
     />
   );
 }
@@ -108,11 +109,33 @@ function ExportStats({ state, tableCount, elapsed }: { state: ExportState; table
 function StatStrip({ tables, rows, files, filesSub, fetched }: { tables: string; rows: string; files: string; filesSub?: string | undefined; fetched: string }) {
   return (
     <Tiles columns={4}>
-      <Tile label="tables" value={tables} />
-      <Tile label="rows fetched" value={rows} />
-      <Tile label="transcript files" value={files} sub={filesSub} />
-      <Tile label="fetched · elapsed" value={fetched} />
+      <Tile label="Tables" value={tables} />
+      <Tile label="Rows fetched" value={rows} />
+      <Tile label="Transcript files" value={files} sub={filesSub} />
+      <Tile label="Fetched" value={fetched} />
     </Tiles>
+  );
+}
+
+// What the archive holds, in the admin's words: one row per group with a sentence, then the exact table names behind a
+// disclosure for whoever needs them.
+function Included({ tables }: { tables: readonly TableProgress[] }) {
+  const groups = exportGroups(tables.map((table) => table.name));
+  return (
+    <>
+      {groups.map((group) => (
+        <Row key={group.title} label={<span className="font-medium text-foreground">{group.title}</span>} className="[&_[data-slot=item-title]]:text-sm sm:[&_[data-slot=item-title]]:w-52"><span className="text-muted-foreground">{group.description}</span></Row>
+      ))}
+      <details className="group px-4 py-2.5 max-sm:py-0 max-sm:open:pb-2.5">
+        <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-sm text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+          <ChevronRightIcon className="size-3.5 transition-transform group-open:rotate-90" aria-hidden />File format and tables
+        </summary>
+        <p className="mt-2 pl-4.5 text-xs text-muted-foreground">One JSON Lines file for each of the {tables.length} tables, a manifest, and each stored transcript as a gzip file.</p>
+        <dl className="mt-2.5 grid gap-x-4 gap-y-2 pb-1 pl-4.5 text-xs sm:grid-cols-[13rem_minmax(0,1fr)]">
+          {groups.map((group) => <div key={group.title} className="contents"><dt className="text-muted-foreground">{group.title}</dt><dd className="font-mono break-words">{group.tables.join(", ")}</dd></div>)}
+        </dl>
+      </details>
+    </>
   );
 }
 
@@ -125,8 +148,8 @@ function TablesTable({ tables, reason }: { tables: readonly TableProgress[]; rea
         {tables.map((table) => (
           <TableRow key={table.name} className={table.status === "fetching" || table.status === "failed" ? "bg-muted/50" : undefined}>
             <TableCell className="font-mono text-xs">{table.name}</TableCell>
-            <TableCell className="text-right tabular-nums">{table.status === "waiting" ? "·" : count(table.rows)}</TableCell>
-            <TableCell className="text-right tabular-nums">{table.status === "waiting" ? "·" : fileSize(table.bytes)}</TableCell>
+            <TableCell className="text-right tabular-nums">{table.status === "waiting" ? none : count(table.rows)}</TableCell>
+            <TableCell className="text-right tabular-nums">{table.status === "waiting" ? none : fileSize(table.bytes)}</TableCell>
             <TableCell><TableStatus table={table} reason={reason} /></TableCell>
           </TableRow>
         ))}
@@ -136,51 +159,62 @@ function TablesTable({ tables, reason }: { tables: readonly TableProgress[]; rea
 }
 
 function TableStatus({ table, reason }: { table: TableProgress; reason: string | null }) {
-  if (table.status === "waiting") return <span className="text-faint">waiting</span>;
-  if (table.status === "done") return <span className="text-muted-foreground">done</span>;
-  if (table.status === "fetching") return <span><Status tone="ok">fetching</Status> <span className="text-faint">· page {table.pages + 1}</span></span>;
-  return <span className="inline-block max-w-80 truncate align-middle" title={reason ?? undefined}><Status tone="bad">failed · {reason}</Status></span>;
+  if (table.status === "waiting") return <span className="text-muted-foreground">Waiting</span>;
+  if (table.status === "done") return <span className="text-muted-foreground">Done</span>;
+  if (table.status === "fetching") return <span><Status tone="ok">Fetching</Status> <span className="text-muted-foreground">page {table.pages + 1}</span></span>;
+  return <span className="inline-block max-w-80 truncate align-middle" title={reason ?? undefined}><Status tone="bad">Failed · {reason}</Status></span>;
 }
 
 // The "Archive" box: its contents as rows, the phase's actions in the footer.
-function ExportPanel({ exporter, tableCount, elapsed, files }: { exporter: Exporter; tableCount: number; elapsed: number | null; files: number | null }) {
+function ExportPanel({ exporter, tables, elapsed, files }: { exporter: Exporter; tables: readonly TableProgress[]; elapsed: number | null; files: number | null }) {
   const { state } = exporter;
+  const tableCount = tables.length;
   const contents = (
-    <Row label="Contents" align="start">
-      <ul className="font-mono text-xs leading-loose text-muted-foreground">
+    <Row label="Contents">
+      <ul className="font-mono text-xs leading-loose">
         <li>manifest.json</li>
-        <li>tables/&lt;table&gt;.jsonl <span className="text-faint">× {count(tableCount)}</span></li>
-        <li>transcripts/&lt;id&gt;.json.gz <span className="text-faint">× {files === null ? "·" : count(files)}</span></li>
+        <li>tables/&lt;table&gt;.jsonl <span className="text-muted-foreground">× {count(tableCount)}</span></li>
+        <li>transcripts/&lt;id&gt;.json.gz{files === null ? null : <span className="text-muted-foreground"> × {count(files)}</span>}</li>
       </ul>
     </Row>
   );
   switch (state.phase) {
-    case "idle": return <IdlePanel empty={tableCount === 0} onStart={exporter.start}>{contents}</IdlePanel>;
+    case "idle": return <IdlePanel tables={tables} onStart={exporter.start} />;
     case "failed": return <FailedPanel progress={state.progress} stoppedAt={state.stoppedAt} reason={state.reason} onRetry={exporter.retry} onDiscard={() => exporter.reset("discarded")}>{contents}</FailedPanel>;
-    case "done": return <DonePanel progress={state.progress} archive={state.archive} elapsed={elapsed} onSave={exporter.save} onReset={() => exporter.reset("restarted")}>{contents}</DonePanel>;
+    case "done": return <DonePanel progress={state.progress} archive={state.archive} elapsed={elapsed} onSave={exporter.save} onReset={() => exporter.reset("restarted")} />;
     default: return <ProgressPanel phase={state.phase} progress={state.progress} onCancel={() => exporter.reset("cancelled")}>{contents}</ProgressPanel>;
   }
 }
 
-function Panel({ status, actions, children }: { status?: ReactNode; actions: ReactNode; children: ReactNode }) {
+function Panel({ status, actions, children }: { status?: ReactNode; actions: ReactNode; children?: ReactNode }) {
   return (
     <>
-      <BoxHeading title="Archive" />
       <Box>
         {children}
-        <BoxFooter status={status}>{actions}</BoxFooter>
+        <BoxFooter status={status} statusFirst>{actions}</BoxFooter>
       </Box>
     </>
   );
 }
 
-function IdlePanel({ empty, onStart, children }: { empty: boolean; onStart: () => void; children: ReactNode }) {
+// What the archive holds and how to keep it, beside the export actions before and after the export.
+function ArchiveNote() {
+  return <span className="flex gap-2 text-xs text-foreground"><ShieldAlertIcon className="mt-px size-4 shrink-0 text-warning" aria-hidden />{warning}</span>;
+}
+
+// Before an export: the one action with the note on keeping the archive safe, then what it will hold as its own section.
+function IdlePanel({ tables, onStart }: { tables: readonly TableProgress[]; onStart: () => void }) {
+  if (tables.length === 0) return <Box><Empty>Nothing to export. The controller lists no tables.</Empty></Box>;
   return (
-    <Panel actions={<Button data-focus-target disabled={empty} onClick={onStart}>Export all data</Button>}>
-      {children}
-      <Row label="Includes" align="start"><span className="text-bordeaux">{warning}</span></Row>
-      {empty ? null : <Row label="Takes">A few minutes <span className="text-faint">· keep this tab open</span></Row>}
-    </Panel>
+    <>
+      <Box>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-3 px-4 py-3">
+          <div className="min-w-0 flex-1 basis-64"><ArchiveNote /></div>
+          <Button data-focus-target size="lg" className="max-sm:w-full" onClick={onStart}>Download ZIP</Button>
+        </div>
+      </Box>
+      <Section title="In the ZIP" className="mt-6"><Included tables={tables} /></Section>
+    </>
   );
 }
 
@@ -189,11 +223,11 @@ function ProgressPanel({ phase, progress, onCancel, children }: { phase: Running
   const { tablesDone } = totals(progress);
   const filesSettled = files.fetched + files.missing;
   return (
-    <Panel status={<span className="text-faint">{phase === "zipping" ? "Building the zip. Keep this tab open." : "Leaving the page cancels the export."}</span>}
+    <Panel status={<span className="text-muted-foreground">{phase === "zipping" ? "Building the zip. Keep this tab open." : "Leaving the page cancels the export."}</span>}
       actions={<Button data-focus-target variant="outline" onClick={onCancel}>Cancel</Button>}>
       {children}
       <Row label="Tables"><ProgressBar value={`${count(tablesDone)} of ${count(tables.length)}`} fraction={tablesDone / tables.length} /></Row>
-      <Row label={<span className={files.total === null ? "text-faint" : undefined}>Transcript files</span>}>
+      <Row label={<span className={files.total === null ? "text-muted-foreground" : undefined}>Transcript files</span>}>
         <ProgressBar value={files.total === null ? "after tables" : `${count(filesSettled)} of ${count(files.total)}`} fraction={files.total === null ? 0 : files.total === 0 ? 1 : filesSettled / files.total} />
       </Row>
     </Panel>
@@ -220,20 +254,28 @@ function FailedPanel({ progress, stoppedAt, reason, onRetry, onDiscard, children
   );
 }
 
-function DonePanel({ progress, archive, elapsed, onSave, onReset, children }: { progress: Progress; archive: Extract<ExportState, { phase: "done" }>["archive"]; elapsed: number | null; onSave: () => void; onReset: () => void; children: ReactNode }) {
+// After an export: the file handed to the browser, then what went into it as labelled facts, like a project's token box.
+// The page cannot know that the browser saved it, so it says the download started. The file can be downloaded again;
+// "Create a fresh export" reads everything afresh.
+function DonePanel({ progress, archive, elapsed, onSave, onReset }: { progress: Progress; archive: Extract<ExportState, { phase: "done" }>["archive"]; elapsed: number | null; onSave: () => void; onReset: () => void }) {
   if (!archive) {
-    return (
-      <Panel status={<span className="text-faint">Nothing to export yet. FRED has not stored a review.</span>} actions={<Button data-focus-target variant="ghost" onClick={onReset}>Start over</Button>}>
-        {children}
-      </Panel>
-    );
+    return <Panel status={<span className="text-muted-foreground">Nothing to export yet. FRED has not stored a review.</span>} actions={<Button data-focus-target variant="ghost" onClick={onReset}>Start over</Button>} />;
   }
+  const facts = [
+    ["Created", time(progress.startedAt)], ["Size", sentenceStart(fileSize(archive.blob.size))], ["Records", count(totals(progress).rows)],
+    ["Transcripts", progress.files.fetched ? count(progress.files.fetched) : "None collected"],
+  ] as const;
   return (
-    <Panel actions={<><Button variant="ghost" onClick={onReset}>Start over</Button><Button data-focus-target variant="outline" onClick={onSave}>Save again</Button></>}>
-      {children}
-      <Row label={<Status tone="ok">Saved</Status>} sub={`${fileSize(archive.blob.size)} · ${count(totals(progress).rows)} rows · ${count(progress.files.fetched)} transcripts · ${duration(elapsed)}`}>
-        <span className="block truncate font-mono text-xs" title={archive.fileName}>{archive.fileName}</span>
-      </Row>
+    <Panel status={<ArchiveNote />}
+      actions={<><Button variant="outline" onClick={onReset}>Create a fresh export</Button><Button data-focus-target onClick={onSave}>Download this ZIP again</Button></>}>
+      <div className="px-4 py-3">
+        <p className="inline-flex items-center gap-2 text-[0.9375rem] font-semibold"><CheckCircle2Icon className="size-4 text-brand" aria-hidden />Export ready</p>
+        <p className="mt-0.5 pl-6 text-muted-foreground">Download started{elapsed !== null && elapsed >= 10_000 ? `, after ${duration(elapsed)}` : ""}.</p>
+        <p className="mt-2 pl-6 font-mono text-xs [overflow-wrap:anywhere]">{archive.fileName}</p>
+      </div>
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 py-3 text-xs sm:grid-cols-4">
+        {facts.map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-muted-foreground">{label}</dt><dd className="mt-0.5 text-sm tabular-nums">{value}</dd></div>)}
+      </dl>
     </Panel>
   );
 }

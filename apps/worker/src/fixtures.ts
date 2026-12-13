@@ -15,6 +15,7 @@ const diff = [{ old_path: "src/counter.ts", new_path: "src/counter.ts", diff: "@
 export const fixtureContext: ReviewContext = {
   mrUrl: "http://127.0.0.1/fixtures/example/-/merge_requests/1", title: "Preserve counter inputs", description: "Synthetic merge request", reviewBaseSha: baseSha,
   diffRefs: { base_sha: baseSha, start_sha: baseSha, head_sha: headSha },
+  targetBranch: "main", instructionSha: "c".repeat(40), targetCloneUrl: "http://127.0.0.1/fixtures/example.git",
   fullDiff: diff, reviewDiff: diff, discussions: [], hints: [], cloneUrl: "http://127.0.0.1/fixtures/example.git",
 };
 

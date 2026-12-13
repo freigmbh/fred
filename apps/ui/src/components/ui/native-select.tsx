@@ -85,7 +85,7 @@ function NativeSelectOptGroup({
 
 // Project addition: the faint prefix of a face, "Status" before "All".
 function SelectPrefix({ children }: { children: React.ReactNode }) {
-  return <span className="text-faint">{children}</span>
+  return <span className="text-muted-foreground">{children}</span>
 }
 
 export { NativeSelect, NativeSelectOptGroup, NativeSelectOption, SelectPrefix }

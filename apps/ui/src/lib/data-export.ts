@@ -6,7 +6,7 @@ import { api, type ExportManifest, type ExportTable, type TranscriptId } from ".
 import { archiveManifest, archiveName, availableTranscripts, buildArchive, jsonl } from "./archive";
 import { fredVersion } from "./version";
 import { saveFile } from "./save-file";
-import { useAdminSecret } from "./secret";
+import { useCredential } from "./credential";
 
 // Tries per controller call before the export stops, and transcript downloads in flight at once.
 export const attempts = 3;
@@ -67,7 +67,7 @@ function snapshot(job: Job) {
 // export holds its data for retry, asks first and then discards it.
 export function useDataExport(manifest: ExportManifest | undefined) {
   const client = useConvex();
-  const { secret } = useAdminSecret();
+  const { credential } = useCredential();
   const [state, setState] = useState<ExportState>({ phase: "idle", ended: null });
   const job = useRef<Job | null>(null);
   const abort = useRef<AbortController | null>(null);
@@ -79,13 +79,13 @@ export function useDataExport(manifest: ExportManifest | undefined) {
   useEffect(() => () => abort.current?.abort(), []);
 
   function begin(current: Job) {
-    if (!secret) return;
+    if (!credential) return;
     abort.current?.abort();
     const controller = new AbortController();
     abort.current = controller;
     job.current = current;
     const publish = (phase: RunningPhase) => setState({ phase, progress: snapshot(current) });
-    runExport({ client, adminSecret: secret, job: current, signal: controller.signal, publish }).then(
+    runExport({ client, credential, job: current, signal: controller.signal, publish }).then(
       (archive) => {
         if (controller.signal.aborted) return;
         if (archive) saveFile(archive.blob, archive.fileName);
@@ -124,19 +124,19 @@ export function useDataExport(manifest: ExportManifest | undefined) {
   };
 }
 
-type RunContext = { client: ReturnType<typeof useConvex>; adminSecret: string; job: Job; signal: AbortSignal; publish: (phase: RunningPhase) => void };
+type RunContext = { client: ReturnType<typeof useConvex>; credential: string; job: Job; signal: AbortSignal; publish: (phase: RunningPhase) => void };
 
 // Reads every table not yet done, continuing a failed one at its cursor, then fetches the transcript files not yet fetched,
 // then zips. Returns null without zipping when no table had a row. Throws the cause of the first call that ran out of tries.
 async function runExport(context: RunContext) {
-  const { client, adminSecret, job, signal, publish } = context;
+  const { client, credential, job, signal, publish } = context;
   const encoder = new TextEncoder();
   for (const [name, table] of job.tables) {
     if (table.status === "done") continue;
     table.status = "fetching";
     publish("tables");
     while (table.status === "fetching") {
-      const page = await request(() => client.query(api.admin.exportPage, { adminSecret, table: name, cursor: table.cursor }), signal);
+      const page = await request(() => client.query(api.admin.exportPage, { credential, table: name, cursor: table.cursor }), signal);
       const chunk = encoder.encode(jsonl(page.rows));
       table.chunks.push(chunk);
       table.pages += 1;
@@ -161,7 +161,7 @@ async function runExport(context: RunContext) {
 
 // Downloads the pending transcript files a few at a time. A file deleted since its row was read is left out and counted as
 // missing. The first other failure stops new downloads, waits for those in flight, and is thrown.
-async function fetchFiles({ client, adminSecret, job, signal, publish }: RunContext) {
+async function fetchFiles({ client, credential, job, signal, publish }: RunContext) {
   const pending = job.transcriptIds.filter((id) => !job.files.has(id) && !job.missing.has(id));
   let stopped = false;
   async function worker() {
@@ -169,7 +169,7 @@ async function fetchFiles({ client, adminSecret, job, signal, publish }: RunCont
       const transcriptId = pending.shift();
       if (transcriptId === undefined) return;
       try {
-        const { bytes } = await request(() => client.action(api.admin.downloadTranscript, { adminSecret, transcriptId }), signal);
+        const { bytes } = await request(() => client.action(api.admin.downloadTranscript, { credential, transcriptId }), signal);
         job.files.set(transcriptId, new Uint8Array(bytes));
         job.fileBytes += bytes.byteLength;
       } catch (cause) {
@@ -187,7 +187,7 @@ async function fetchFiles({ client, adminSecret, job, signal, publish }: RunCont
   if (failure) throw failure.reason;
 }
 
-// Runs one controller call with up to `attempts` tries, waiting a second longer before each retry. A rejected secret and a
+// Runs one controller call with up to `attempts` tries, waiting a second longer before each retry. A rejected credential and a
 // deleted transcript are final at once. Throws the abort reason as soon as the export is cancelled, even mid-request.
 async function request<T>(call: () => Promise<T>, signal: AbortSignal) {
   for (let attempt = 1; ; attempt++) {

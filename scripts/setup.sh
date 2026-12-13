@@ -270,10 +270,16 @@ if confirm 'Show the webhook secret once so you can copy it into GitLab?'; then 
 note 'GitLab must reach that URL over the company network. A localhost URL will not work from a different host.'
 note 'Reviews need the connected token and the webhook. Private-fork MRs are reviewed only when the token can read the source project.'
 confirm 'Are project tokens connected and project webhooks ready?' || SKIPPED+=('Connect each project with its 0 FRED token in the admin UI and add its webhook')
+if confirm 'Set up GitLab sign-in for the admin UI? Without it, only the admin secret opens the UI.'; then
+  step 'GitLab Admin area > Applications > Add new application: name FRED, Confidential on, scope read_user. Trusted skips the consent screen.'
+  step 'Redirect URI: the address people open the admin UI at, ending in a slash, for example https://fred.company.example/.'
+  field GITLAB_OAUTH_CLIENT_ID Optional 'Application ID GitLab shows for that application.'
+  field GITLAB_OAUTH_CLIENT_SECRET Optional 'Secret GitLab shows once for that application.' '' yes
+fi
 
 stage 'Configure OpenRouter'
 open_url 'https://openrouter.ai/settings/keys'
-step 'Create or select a service API token for the worker.'
+step 'Create or select a service API token for the worker. Its account needs the Business or Enterprise plan: FRED sends every request to the EU endpoint, which rejects other accounts.'
 field OPENROUTER_API_TOKEN Required 'OpenRouter API token used for all review models in every project.' '' yes
 note 'Setup does not call model APIs or validate billing access. Select models and reasoning effort per project and stage in the admin UI.'
 

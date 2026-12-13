@@ -1,5 +1,5 @@
+import { cn } from "cn";
 import { MonitorIcon, MoonIcon, SunIcon } from "lucide-react";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { themes, useTheme, type Theme } from "@/lib/theme";
 
 const options = {
@@ -8,19 +8,22 @@ const options = {
   system: { label: "System", Icon: MonitorIcon },
 } satisfies Record<Theme, { label: string; Icon: typeof SunIcon }>;
 
-// Light, dark, and system as a single-select icon group. Pressing the active one again keeps it.
+// The theme as three icon buttons, light, dark, and system, with the chosen one lifted and marked pressed. Each names
+// its theme to screen readers and in its tooltip.
 export function ThemeSwitch() {
   const { theme, setTheme } = useTheme();
   return (
-    <ToggleGroup aria-label="Theme" variant="outline" size="sm" spacing={0} value={[theme]}
-      onValueChange={(value) => {
-        const next = themes.find((option) => option === value[0]);
-        if (next) setTheme(next);
-      }}>
+    <div role="group" aria-label="Theme" className="inline-flex items-center gap-0.5 rounded-md bg-foreground/[0.06] p-0.5">
       {themes.map((value) => {
         const { label, Icon } = options[value];
-        return <ToggleGroupItem key={value} value={value} aria-label={label} title={label}><Icon /></ToggleGroupItem>;
+        const chosen = value === theme;
+        return (
+          <button key={value} type="button" aria-pressed={chosen} aria-label={`${label} theme`} title={`${label} theme`} onClick={() => setTheme(value)}
+            className={cn("inline-flex size-6 items-center justify-center rounded-sm max-md:size-11", chosen ? "bg-card text-foreground shadow-xs dark:bg-accent" : "text-muted-foreground hover:text-foreground")}>
+            <Icon className="size-3.5" aria-hidden />
+          </button>
+        );
       })}
-    </ToggleGroup>
+    </div>
   );
 }

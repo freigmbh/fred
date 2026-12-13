@@ -11,12 +11,43 @@ import { fixtureJob, testServices } from "./testLayers";
 const result = () => buildResult({ jobId: "fixture-job", botUserIds: [3], candidates: stage1Output.parse(fixture.detect).candidates, validation: stage2Output.parse(fixture.validate), previous: [], context: fixtureContext, hints: [] });
 
 describe("publication recovery", () => {
-  it("acknowledges an unsupported inline anchor only after the full finding is in the summary", async () => {
+  it("points the summary at each finding thread once the threads exist", async () => {
     const test = testServices();
     const intent = await Effect.runPromise(result());
-    const gitlab = { ...test.gitlab, publishDiscussion: () => Effect.fail(new GitLabError({ message: "invalid position", status: 400 })) };
+    const posted = intent.effects[0]!.kind === "summary" ? intent.effects[0]!.body : "";
+    const linked: string[] = [];
+    const gitlab = { ...test.gitlab, updateSummary: (input: { noteId: string; rewrite: (body: string) => string }) => Effect.sync(() => { linked.push(`${input.noteId}: ${input.rewrite(posted)}`); }) };
     await Effect.runPromise(publishResult(fixtureJob, intent, test.control, gitlab));
-    expect(test.calls).toEqual(["summary", "ack:summary", "ack:finding:0", "label", "ack:label", "complete"]);
+    expect(test.calls).toEqual(["summary", "ack:summary", "inline", "ack:finding:0", "label", "ack:label", "complete"]);
+    expect(posted).toContain("in full, until the threads are posted");
+    expect(linked).toEqual([expect.stringMatching(/^note-1: .+#note_note-2\)/s)]);
+    expect(linked[0]).not.toMatch(/fred-finding-|fred-pending-threads|until the threads are posted/);
+  });
+
+  it("completes a published review when GitLab refuses the summary edit", async () => {
+    const test = testServices();
+    const gitlab = { ...test.gitlab, updateSummary: () => Effect.fail(new GitLabError({ message: "forbidden", status: 403 })) };
+    await Effect.runPromise(publishResult(fixtureJob, await Effect.runPromise(result()), test.control, gitlab));
+    expect(test.calls.slice(-2)).toEqual(["ack:label", "complete"]);
+  });
+
+  it("leaves the summary alone when the MR head moves after the last effect", async () => {
+    const test = testServices();
+    const intent = await Effect.runPromise(result());
+    const gitlab = { ...test.gitlab, isCurrent: () => Effect.succeed(!test.calls.includes("ack:label")) };
+    await Effect.runPromise(publishResult(fixtureJob, intent, test.control, gitlab));
+    expect(test.calls.slice(-2)).toEqual(["ack:label", "complete"]);
+  });
+
+  it("gives a finding a thread that names its location when GitLab rejects the diff position", async () => {
+    const test = testServices();
+    const bodies: string[] = [];
+    const gitlab = { ...test.gitlab, publishDiscussion: (input: { body: string; position?: unknown }) => input.position
+      ? Effect.fail(new GitLabError({ message: "invalid position", status: 400 }))
+      : Effect.sync(() => { bodies.push(input.body); return { discussionId: "discussion-1", noteId: "note-2" }; }) };
+    await Effect.runPromise(publishResult(fixtureJob, await Effect.runPromise(result()), test.control, gitlab));
+    expect(bodies).toEqual([expect.stringMatching(/^`src\/counter\.ts:\d+`\n\n/)]);
+    expect(test.calls).toEqual(["summary", "ack:summary", "ack:finding:0", "label", "ack:label", "link", "complete"]);
   });
 
   it("stops subsequent effects when a push changes the MR head", async () => {

@@ -8,7 +8,7 @@ import { positionFor } from "../reviewInput";
 import { makeGitLabReview, type ReviewScope } from "./index";
 
 const job: ReviewScope = { projectId: 1, mrIid: 2, headSha: "a".repeat(40), botUserIds: [9], token: "fixture-secret" };
-const metadata = { web_url: "https://gitlab.internal/team/repo/-/merge_requests/2", title: "Change", description: null, sha: job.headSha, source_project_id: 3, diff_refs: { base_sha: "b".repeat(40), start_sha: "c".repeat(40), head_sha: job.headSha }, changes_count: "1+", state: "opened" };
+const metadata = { web_url: "https://gitlab.internal/team/repo/-/merge_requests/2", title: "Change", description: null, sha: job.headSha, target_branch: "release", source_project_id: 3, diff_refs: { base_sha: "b".repeat(40), start_sha: "c".repeat(40), head_sha: job.headSha }, changes_count: "1+", state: "opened" };
 const entry = (path: string, id: string, mode = "100644") => ({ path, id, mode, type: "blob" as const });
 const patch = "@@ -1 +1 @@\n-old\n+new\n";
 const file = { old_path: "known.ts", new_path: "known.ts", diff: patch, new_file: false, renamed_file: false, deleted_file: false };
@@ -26,7 +26,9 @@ const fixture = (override: (url: URL) => Response | undefined = () => undefined)
     const response = override(url);
     if (response) return response;
     if (url.pathname.endsWith("/merge_requests/2")) return json(metadata);
+    if (url.pathname.endsWith("/projects/1")) return json({ http_url_to_repo: "https://gitlab.internal/team/repo.git" });
     if (url.pathname.endsWith("/projects/3")) return json({ http_url_to_repo: "https://gitlab.internal/team/fork.git" });
+    if (url.pathname.endsWith("/projects/1/repository/branches/release")) return json({ commit: { id: "f".repeat(40) } });
     if (url.pathname.endsWith("/diffs")) return json([file]);
     if (url.pathname.endsWith("/raw_diffs")) return new Response(raw);
     if (url.pathname.endsWith("/repository/tree")) return json(url.searchParams.get("ref") === metadata.diff_refs.base_sha ? base : head);
@@ -44,6 +46,7 @@ describe("capped MR diffs", () => {
       return url.searchParams.get("page") === "1" ? json(entries.slice(0, 1), "2") : json(entries.slice(1));
     });
     const context = (await Effect.runPromise(service.loadContext()))!;
+    expect(context).toMatchObject({ cloneUrl: "https://gitlab.internal/team/fork.git", targetCloneUrl: "https://gitlab.internal/team/repo.git", targetBranch: "release", instructionSha: "f".repeat(40) });
     expect(context.fullDiff[0]).toEqual(file);
     expect(context.fullDiff[1]).toMatchObject({ new_path: "missing.ts", recovery: { context: patch } });
     expect(positionFor(context, "known.ts", 1)).toMatchObject({ newLine: 1 });

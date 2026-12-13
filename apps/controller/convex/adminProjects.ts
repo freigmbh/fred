@@ -3,10 +3,10 @@ import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { action, mutation, query, type QueryCtx } from "./_generated/server";
-import { adminAuth, requireAdmin } from "./adminAuth";
+import { adminAuth, requireAdmin, requireAdminAction } from "./adminAuth";
 import { validatePipeline } from "./adminModels";
 import { gitlabWebUrl } from "./gitlabConfig";
-import { checkToken, ensureReviewLabels, inspectProjectToken, setBotAvatar } from "./gitlabTokens";
+import { checkToken, ensureLabels, inspectProjectToken, reviewLabels, setBotAvatar } from "./gitlabTokens";
 import { stageModels } from "./schema";
 import { sealToken } from "./tokenVault";
 
@@ -26,6 +26,7 @@ async function projectRow(ctx: QueryCtx, project: Doc<"projects">) {
   return {
     projectId: project._id, gitlabProjectId: project.gitlabProjectId, path: project.path,
     stageModels: project.stageModels ?? null, pipelineRevision: project.pipelineRevision ?? 0, collectTranscripts: project.collectTranscripts ?? false,
+    sizeLabels: project.sizeLabels ?? false,
     token: token ? tokenSummary(token) : null, lastReviewAt: latest?._creationTime ?? null,
   };
 }
@@ -35,7 +36,7 @@ async function projectRow(ctx: QueryCtx, project: Doc<"projects">) {
 export const projects = query({
   args: adminAuth,
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const [rows, catalog] = await Promise.all([
       ctx.db.query("projects").collect().then((all) => Promise.all(all.map((project) => projectRow(ctx, project)))),
       ctx.db.query("modelCatalog").unique(),
@@ -51,10 +52,21 @@ export const projects = query({
 // Checks a pasted project access token with GitLab, creates missing review labels, stores the sealed token, and sets FRED's
 // face as the bot's avatar. A first connect needs `stageModels`; passing `gitlabProjectId` makes a token replacement refuse
 // another project's token. `avatarSet` is false when GitLab refused the avatar; the project is connected either way.
+// The catalog's display name per model ID, so every page names a model the way the pipeline picker does. A model that left
+// the catalog has no entry; the admin UI then shows its ID.
+export const modelNames = query({
+  args: adminAuth,
+  handler: async (ctx, args) => {
+    await requireAdmin(ctx, args.credential);
+    const catalog = await ctx.db.query("modelCatalog").unique();
+    return Object.fromEntries((catalog?.models ?? []).map((model) => [model.id, model.label]));
+  },
+});
+
 export const connectProject = action({
   args: { ...adminAuth, token: v.string(), stageModels: v.optional(stageModels), gitlabProjectId: v.optional(v.string()) },
   handler: async (ctx, args): Promise<{ projectId: Id<"projects">; path: string; createdLabels: string[]; avatarSet: boolean }> => {
-    requireAdmin(args.adminSecret);
+    await requireAdminAction(ctx, args.credential);
     const token = args.token.trim();
     const found = await inspectProjectToken(token);
     if (args.gitlabProjectId !== undefined && found.gitlabProjectId !== args.gitlabProjectId) {
@@ -62,7 +74,7 @@ export const connectProject = action({
     }
     const pipeline = args.stageModels ? { stageModels: args.stageModels } : {};
     await ctx.runQuery(internal.projectTokens.checkConnectPipeline, { gitlabProjectId: found.gitlabProjectId, ...pipeline });
-    const createdLabels = await ensureReviewLabels(token, found.gitlabProjectId);
+    const createdLabels = await ensureLabels(token, found.gitlabProjectId, reviewLabels);
     const sealedToken = await sealToken(token, found.gitlabProjectId);
     const { projectId } = await ctx.runMutation(internal.projectTokens.store, {
       ...found, sealedToken, ...pipeline,
@@ -75,7 +87,7 @@ export const connectProject = action({
 export const checkProject = action({
   args: { ...adminAuth, projectId: v.id("projects") },
   handler: async (ctx, args): Promise<{ problem: string | null }> => {
-    requireAdmin(args.adminSecret);
+    await requireAdminAction(ctx, args.credential);
     const [row] = await ctx.runQuery(internal.projectTokens.connected, { projectId: args.projectId });
     if (!row) throw new ConvexError({ code: "project_token", message: "This project is not connected." });
     const outcome = await checkToken(row.token, row.gitlabProjectId, row.botUserId);
@@ -89,7 +101,7 @@ export const checkProject = action({
 export const savePipeline = mutation({
   args: { ...adminAuth, projectId: v.id("projects"), stageModels, expectedRevision: v.number() },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const project = await ctx.db.get(args.projectId);
     if (!project) throw new ConvexError("project_not_found");
     const revision = project.pipelineRevision ?? 0;
@@ -104,7 +116,7 @@ export const savePipeline = mutation({
 export const disconnectProject = mutation({
   args: { ...adminAuth, projectId: v.id("projects") },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const row = await ctx.db.query("projectTokens").withIndex("by_project", (q) => q.eq("projectId", args.projectId)).unique();
     if (row) await ctx.db.delete(row._id);
   },

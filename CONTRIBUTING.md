@@ -6,13 +6,14 @@ covers branch names, merge requests, and code reviews.
 ## Outside contributions
 
 FREI's GitLab holds the canonical repository. The GitHub repository is a
-public mirror that maintainers update with releases.
+public mirror. GitLab CI publishes the newest release to it after each
+deploy.
 
 - Open issues and pull requests on GitHub. Use conventional commit syntax
   for the pull request title, as described for merge requests below.
-- The GitHub repository runs no CI. Run `pnpm typecheck` and `pnpm test`
-  before you push. GitLab CI checks the change once a maintainer brings
-  it over.
+- GitHub Actions runs `pnpm typecheck` and `pnpm test` on every pull
+  request. GitLab CI runs the full checks once a maintainer brings the
+  change over.
 - A maintainer lands an accepted pull request through a GitLab merge
   request. It reaches GitHub with the next published release, and the
   maintainer closes the pull request with a link to that commit.

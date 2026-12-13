@@ -1,18 +1,19 @@
 import { spawn, execFileSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { composeConfig } from './compose.mjs';
+import { connectProject, localGitLabName, requestReview, seedProject, startGitLab } from './gitlab.mjs';
 import { planClean, readJson } from './instances.mjs';
 import { snapshot } from './snapshot.mjs';
 
 // The compose services that stay up between commands. Bootstrap runs once per source change.
 const services = ['backend', 'worker', 'dashboard'];
 
-export const usage = 'Usage: pnpm fred dev up|verify|inspect|logs|down|clean [--live openrouter] [--model vendor/model] [--effort default|none|minimal|low|medium|high|xhigh|max] [--scenario success|provider-failure|large-diff] [--json]';
+export const usage = 'Usage: pnpm fred dev up|verify|inspect|logs|down|clean [--live openrouter|gitlab] [--model vendor/model] [--effort default|none|minimal|low|medium|high|xhigh|max] [--scenario success|provider-failure|large-diff] [--json]';
 
 export function parseArguments([command, ...args]) {
   if (!['up', 'verify', 'inspect', 'logs', 'down', 'clean'].includes(command)) throw new Error(usage);
@@ -24,16 +25,17 @@ export function parseArguments([command, ...args]) {
     if (flags[flag] === undefined) throw new Error(usage);
   }
   if (command !== 'verify' && Object.keys(flags).some((flag) => flag !== '--json')) throw new Error(usage);
-  if (flags['--live'] && flags['--live'] !== 'openrouter') throw new Error(usage);
+  if (flags['--live'] && !['openrouter', 'gitlab'].includes(flags['--live'])) throw new Error(usage);
   if (flags['--model'] && !/^[^\s/]+\/[^\s]+$/.test(flags['--model'])) throw new Error('Use a namespaced OpenRouter model ID, such as vendor/model');
   if (flags['--effort'] && !['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(flags['--effort'])) throw new Error(usage);
   if (flags['--scenario'] && !['success', 'provider-failure', 'large-diff'].includes(flags['--scenario'])) throw new Error(usage);
+  if (flags['--live'] === 'gitlab' && Object.keys(flags).some((flag) => !['--live', '--json'].includes(flag))) throw new Error('GitLab verification runs the success scenario with the project pipeline and simulated OpenRouter responses');
   if (flags['--live'] && flags['--scenario'] === 'provider-failure') throw new Error('Failure scenarios use simulated OpenRouter responses');
   return { command, flags };
 }
 
 export async function openRouterKey(root, live, env = process.env) {
-  if (!live) return {};
+  if (live !== 'openrouter') return {};
   const name = 'OPENROUTER_API_TOKEN';
   let value = env[name];
   for (const path of ['.env.dev', 'apps/worker/.env']) {
@@ -104,6 +106,39 @@ export async function clean(stateRoot, instance, directory, docker) {
   console.log(JSON.stringify({ removed: [{ instance, directory, reason: 'current worktree' }, ...plan.remove], skipped: plan.skipped }, null, 2));
 }
 
+// The instance's backend container and whether it is on the shared local GitLab's network.
+async function gitlabLink(compose) {
+  const backend = await compose(['ps', '-q', 'backend'], { capture: true });
+  const networks = JSON.parse(await docker(['inspect', '--format', '{{json .NetworkSettings.Networks}}', backend], { capture: true }));
+  return { backend, joined: Boolean(networks[localGitLabName]) };
+}
+
+// Puts a running instance on the shared local GitLab's network, where GitLab reaches its controller as `alias`. The
+// worker shares the backend's network namespace, so the one connection serves both.
+async function joinGitLab(compose, alias) {
+  const link = await gitlabLink(compose);
+  if (!link.joined) await docker(['network', 'connect', '--alias', alias, localGitLabName, link.backend]);
+}
+
+// Takes a running instance off the shared local GitLab's network. An instance left on it cannot start once that GitLab is removed.
+async function leaveGitLab(compose) {
+  const link = await gitlabLink(compose);
+  if (link.joined) await docker(['network', 'disconnect', localGitLabName, link.backend]);
+}
+
+// Joins a running instance to the shared local GitLab, connects its project there, and requests one review the way a
+// person does. Returns the merge request whose review the worker must claim. Call leaveGitLab when the check ends.
+async function requestGitLabReview({ name, root, directory, compose, metadata }) {
+  const gitlab = await startGitLab({ docker, lock });
+  await joinGitLab(compose, name);
+  const project = await seedProject(gitlab, { name, root, stateFile: join(directory, 'gitlab.json'),
+    webhookUrl: `http://${name}:3211/webhook/gitlab`, webhookSecret: metadata.settings.webhookSecret });
+  await connectProject(metadata.controllerUrl, metadata.settings.adminSecret, project);
+  const request = await requestReview(gitlab, project, { root, runId: randomUUID() });
+  process.stderr.write(`Review requested on ${gitlab.url}${request.path}. Sign in as root with the password in ${gitlab.credentialsFile}.\n`);
+  return { projectId: request.projectId, mrIid: request.mrIid };
+}
+
 export async function develop(args) {
   const { command, flags } = parseArguments(args);
   const root = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
@@ -171,10 +206,13 @@ export async function develop(args) {
       } else {
         const verifyArgs = Object.entries(flags).filter(([flag]) => flag !== '--json').flatMap(([flag, value]) => [flag, value]);
         try {
-          await compose(['exec', '-T', 'worker', 'node', '--import', 'tsx/esm', 'src/dev/client.ts', 'verify', ...verifyArgs], { input: JSON.stringify(keys), report: true });
+          const input = flags['--live'] === 'gitlab' ? await requestGitLabReview({ name, root: source, directory, compose, metadata }) : keys;
+          await compose(['exec', '-T', 'worker', 'node', '--import', 'tsx/esm', 'src/dev/client.ts', 'verify', ...verifyArgs], { input: JSON.stringify(input), report: true });
         } catch (error) {
           await compose(['stop', 'worker']);
           throw error;
+        } finally {
+          if (flags['--live'] === 'gitlab') await leaveGitLab(compose);
         }
       }
     } finally {

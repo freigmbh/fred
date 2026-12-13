@@ -6,6 +6,7 @@ import type { QueryCtx } from "./_generated/server";
 export const noteKeys = {
   // The denial of a job at claim.
   jobDenial: (jobId: Id<"reviewJobs">) => jobId,
+  jobRetry: (jobId: Id<"reviewJobs">) => `${jobId}:retry`,
   // One failure comment per failed lease generation of a job.
   jobFailure: (jobId: Id<"reviewJobs">, leaseGeneration: number) => `${jobId}:failure:${leaseGeneration}`,
   // A denial at enqueue, before any job exists. A repeated request with the same denial reason posts nothing new.

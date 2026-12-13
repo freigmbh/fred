@@ -1,7 +1,6 @@
 import { redactSecrets } from "@fred/contracts";
 import type { FunctionArgs } from "convex/server";
 import { Effect } from "effect";
-import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import type { api } from "../../controller/convex/_generated/api";
@@ -15,9 +14,6 @@ type Attempt = Pick<StoreArgs, "stage" | "model" | "effort" | "outcome"> & { rel
 // Gzipped transcripts above this size are recorded as omitted. Convex caps one function argument at 16 MiB.
 const transcriptByteLimit = 8 * 1024 * 1024;
 const gzipAsync = promisify(gzip);
-
-// SHA-256 hex of the review rules a prompt used, so transcripts group by prompt version.
-export const rulesSha = (rules: string) => createHash("sha256").update(rules).digest("hex");
 
 // The transcript file's JSON. Every string value is redacted on its own, so an escape in the serialized text is never cut.
 function transcriptJson(job: ClaimedJob, attempt: Attempt, live: StageTranscript, endedAt: number, secrets: readonly string[]) {

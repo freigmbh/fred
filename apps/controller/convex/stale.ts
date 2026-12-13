@@ -12,6 +12,8 @@ export const failStale = internalMutation({
       await ctx.db.patch(job._id, { leaseExpiresAt: REPORTED_EXPIRY });
       await captureJob(ctx, job, { kind: "interrupted", phase: "publish", at: Date.now(), reason: "lease_expired" });
     }
+    const inactive = await ctx.db.query("workers").withIndex("by_last_seen", (q) => q.lt("lastSeenAt", Date.now() - 86_400_000)).take(32);
+    for (const worker of inactive) await ctx.db.delete(worker._id);
     return failed;
   },
 });

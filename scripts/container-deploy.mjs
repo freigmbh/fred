@@ -4,8 +4,11 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { controllerEnvironment, controllerSettingKeys, ensureTokenKey, updateControllerEnvironment, validateValue } from './setup-env.mjs';
 
-const stackControllerKeys = ['ADMIN_SECRET', ...controllerSettingKeys];
+// Controller variables the Docker deploy job and pilot deployments set from their configuration; controllerChanges compares only these.
+export const stackControllerKeys = ['ADMIN_SECRET', ...controllerSettingKeys];
 
+// Lists the `{ name, value }` updates that make the controller's stack variables in `current` match `env`. A value missing or
+// empty in `env` becomes null, which removes the variable. Variables outside stackControllerKeys are never touched.
 export function controllerChanges(env, current) {
   return stackControllerKeys.flatMap((name) => {
     const value = env[name] || null;

@@ -1,17 +1,23 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "@fontsource/metropolis/400.css";
+@import "@fontsource/metropolis/500.css";
+@import "@fontsource/metropolis/600.css";
+@import "@fontsource/metropolis/800-italic.css";
+@import "@fontsource/jetbrains-mono/400.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* Frei brand in the Settings language: neutral light and dark surfaces, grouped inset boxes, an ink primary button that
-   becomes paper in dark. Frei green lives in --brand (links, active marks) and --sidebar-primary (the selected nav pill),
+   becomes paper in dark. Frei green lives in --brand (links, active marks) and --sidebar-primary (the tint of the selected nav item),
    and --ring keeps focus green. Dark is plain gray, never green-tinted. Providers and labs keep their brand colors; ink-like
    labs follow the foreground so they stay visible in dark. The shadcn tokens keep their stock meaning, so stock primitives
    need no restyling. */
 @theme inline {
-  --font-sans: Metropolis, "Avenir Next", Futura, ui-sans-serif, system-ui, sans-serif;
+  --font-sans: Metropolis, ui-sans-serif, system-ui, sans-serif;
   --font-heading: var(--font-sans);
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   /* Body text is 13px; stock mira primitives use text-xs (12px). */
   --text-sm: 0.8125rem;
   --text-sm--line-height: calc(1.25 / 0.8125);
@@ -50,19 +56,14 @@
   --color-sidebar-accent: var(--sidebar-accent);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-ring: var(--sidebar-ring);
   --color-brand: var(--brand);
+  --color-row-open: var(--row-open);
+  --color-link: var(--link);
   --color-faint: var(--faint);
   --color-bordeaux: var(--bordeaux);
   --color-claude: var(--claude);
   --color-codex: var(--codex);
   --color-warning: var(--warning);
-  --color-nav-overview: var(--nav-overview);
-  --color-nav-queue: var(--nav-queue);
-  --color-nav-reviews: var(--nav-reviews);
-  --color-nav-spend: var(--nav-spend);
-  --color-nav-projects: var(--nav-projects);
-  --color-nav-export: var(--nav-export);
   --radius-sm: 5px;
   --radius-md: 7px;
   --radius-lg: 10px;
@@ -76,6 +77,8 @@
   --card: #ffffff;
   --card-foreground: #1d1d1f;
   --popover: #ffffff;
+  /* The surface of an open table row and its detail. */
+  --row-open: #f0f0f2;
   --popover-foreground: #1d1d1f;
   --primary: #1d1d1f;
   --primary-foreground: #ffffff;
@@ -83,42 +86,42 @@
   --secondary-foreground: #1d1d1f;
   --muted: #f0f0f2;
   --muted-foreground: #515154;
-  --faint: #86868b;
+  /* The quietest text. 4.5:1 or better on every surface it sits on: card, page, the muted tint, and the sidebar. */
+  --faint: #6a6a6f;
   --accent: #f0f0f2;
   --accent-foreground: #1d1d1f;
-  --destructive: #730019;
-  --bordeaux: #730019;
-  --warning: #b06a00;
+  --destructive: #a01b3a;
+  --bordeaux: #a01b3a;
+  --warning: #9a5c00;
   --border: #e2e2e6;
   --input: #d9d9de;
+  /* Form field borders and the off switch track, 3:1 against the card. */
+  --field-border: #8e8e95;
   --ring: #488128;
   --brand: #488128;
+  /* Green text. A step darker than the brand green, which falls short of 4.5:1 on the gray page and sidebar surfaces. */
+  --link: #3c7020;
   --sidebar: #ececee;
   --sidebar-foreground: #1d1d1f;
   --sidebar-primary: #488128;
-  --sidebar-primary-foreground: #ffffff;
+  /* The selected nav item is a green tint with dark green text, not a solid pill. */
+  --sidebar-primary-foreground: #2f5f17;
   --sidebar-accent: #e1e1e4;
   --sidebar-accent-foreground: #1d1d1f;
   --sidebar-border: #e2e2e6;
-  --sidebar-ring: #488128;
-  /* Nav icon tiles: muted per page, Frei green for Overview. White glyphs on all of them. */
-  --nav-overview: #488128;
-  --nav-queue: #6b7280;
-  --nav-reviews: #2f6b1c;
-  --nav-spend: #b06a00;
-  --nav-projects: #4b5563;
-  --nav-export: #8e8e93;
   --claude: #d97757;
   --codex: #1d1d1f;
-  /* Ink-like labs: brand grays that must lift in dark. */
-  --lab-xai: #52575a;
+  /* Ink-like labs: brand grays on a lightness ladder (OpenAI ink, xAI mid, Moonshot light) so they stay apart in a stack.
+     Dark flips the ladder and keeps OpenAI off pure paper, so no gray outshouts the brand colors. */
+  --lab-openai: #1d1d1f;
+  --lab-xai: #6b7075;
   --lab-zai: #3f4a5c;
-  --lab-moonshot: #7a7f78;
+  --lab-moonshot: #a9aea7;
   --chart-1: var(--claude);
   --chart-2: var(--codex);
   --chart-3: #488128;
   --chart-4: #628552;
-  --chart-5: #730019;
+  --chart-5: #a01b3a;
   --radius: 7px;
 }
 
@@ -128,7 +131,10 @@
   --foreground: #f0f0f2;
   --card: #242426;
   --card-foreground: #f0f0f2;
-  --popover: #2a2a2d;
+  /* A step above the muted table header, so a popup lifts off the card it opens over. */
+  --popover: #2e2e32;
+  /* A step above the muted table header too, so an open record does not read as a second header band. */
+  --row-open: #323236;
   --popover-foreground: #f0f0f2;
   --primary: #f0f0f2;
   --primary-foreground: #1a1a1c;
@@ -136,36 +142,34 @@
   --secondary-foreground: #f0f0f2;
   --muted: #2a2a2d;
   --muted-foreground: #b4b4b8;
-  --faint: #7c7c82;
-  --accent: #2a2a2d;
+  /* 4.5:1 or better on every dark surface, including the lifted accent of a highlighted row. */
+  --faint: #a4a4aa;
+  /* Lifted above the popover so hover and keyboard highlight in menus stay visible. */
+  --accent: #3a3a3e;
   --accent-foreground: #f0f0f2;
-  --destructive: #e06a7c;
-  --bordeaux: #e06a7c;
+  --destructive: #ec8494;
+  --bordeaux: #ec8494;
   --warning: #e0a650;
   --border: #333336;
   --input: #3a3a3d;
+  --field-border: #6e6e75;
   --ring: #8abe69;
   --brand: #8abe69;
+  --link: #8abe69;
   --sidebar: #1e1e20;
   --sidebar-foreground: #f0f0f2;
   --sidebar-primary: #8abe69;
-  --sidebar-primary-foreground: #1a1a1c;
+  --sidebar-primary-foreground: #b5dc9b;
   --sidebar-accent: #2a2a2d;
   --sidebar-accent-foreground: #f0f0f2;
   --sidebar-border: #333336;
-  --sidebar-ring: #8abe69;
-  /* Deep enough that the white glyphs keep their contrast on the dark sidebar. */
-  --nav-overview: #4f8a2e;
-  --nav-queue: #5f6670;
-  --nav-reviews: #3d7a28;
-  --nav-spend: #a8650a;
-  --nav-projects: #545c68;
-  --nav-export: #6e6e73;
   --codex: #f0f0f2;
-  --lab-xai: #b9bdc0;
+  --lab-openai: #d4d4d8;
+  --lab-xai: #9a9fa6;
   --lab-zai: #aab4c6;
-  --lab-moonshot: #b0b5ae;
-  --chart-3: #8abe69;
+  --lab-moonshot: #6a6f78;
+  /* The spend chart's green, a step below the brand green, so a field of bars does not outshine the page. */
+  --chart-3: #6c9f52;
   --chart-4: #9ccd7a;
   --chart-5: #e06a7c;
 }
@@ -182,5 +186,169 @@
   }
   button:not(:disabled), [role="button"]:not(:disabled) {
     cursor: pointer;
+  }
+}
+
+/* Unlayered, so these win over the stock primitives' utility classes without editing them. */
+
+/* Table headers read as labels, not as a first data row. */
+[data-slot="table-header"] tr {
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+/* Dark takes the same visible step from the card as light. */
+.dark [data-slot="table-header"] tr {
+  background: var(--muted);
+}
+[data-slot="table-head"] {
+  height: 2.25rem;
+  color: var(--muted-foreground);
+}
+
+/* Inactive segments and the off switch meet WCAG AA text and non-text contrast. */
+[data-slot="tabs-trigger"]:not([data-active]) {
+  color: var(--muted-foreground);
+}
+/* The selected segment lifts off the track in light, where the stock background is too close to the track. */
+:root:not(.dark) [data-slot="tabs-trigger"][data-active] {
+  background: var(--card);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.1);
+}
+.dark [data-slot="tabs-trigger"][data-active] {
+  background: #46464b;
+}
+[data-slot="tabs-trigger"][data-active] {
+  font-weight: 600;
+}
+[data-slot="switch"][data-unchecked] {
+  background: var(--field-border);
+}
+input[data-slot="input"],
+[data-slot="native-select-face"],
+[data-slot="model-picker"],
+[data-slot="dropdown-menu-trigger"],
+select[data-slot="native-select"]:not([class*="opacity-0"]) {
+  border-color: var(--field-border);
+}
+
+/* A disabled primary button is its own solid state, as the Frei system asks, not a faded ink slab that reads as gray. */
+[data-slot="button"].bg-primary:is(:disabled, [data-disabled]) {
+  opacity: 1;
+  background: var(--secondary);
+  color: var(--faint);
+  border-color: transparent;
+  cursor: not-allowed;
+}
+.dark [data-slot="button"].border-border:not(:disabled) {
+  border-color: var(--field-border);
+}
+.dark [data-slot="button"].bg-primary:is(:disabled, [data-disabled]) {
+  background: color-mix(in srgb, var(--primary) 24%, var(--background));
+  color: color-mix(in srgb, var(--primary) 62%, var(--background));
+}
+
+/* A table's first and last cells keep the box's 16px inset, so its text starts and ends where rows, tiles, and footers
+   do. The detail cell an open row spans is exempt: its block sets its own. */
+:is([data-slot="table-head"], [data-slot="table-cell"]):first-child:not([colspan]) {
+  padding-left: 1rem;
+}
+:is([data-slot="table-head"], [data-slot="table-cell"]):last-child:not([colspan]) {
+  padding-right: 1rem;
+}
+
+/* Table values at body size; headers and secondary lines stay at 12px. */
+[data-slot="table"] {
+  font-size: var(--text-sm);
+}
+[data-slot="table-head"] {
+  font-size: 0.75rem;
+}
+
+/* Selected text is a Frei green tint, not the browser's blue, the one blue the UI would otherwise show. */
+::selection {
+  background: color-mix(in srgb, var(--brand) 30%, transparent);
+}
+/* A rejected field is bordeaux, so the text selected in it is neutral: one signal color on one control. */
+input[aria-invalid="true"]::selection {
+  background: color-mix(in srgb, var(--foreground) 15%, transparent);
+}
+
+/* Keyboard focus is a full-strength green outline with an offset, distinct from selection and hover. */
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+/* Stacked nav items draw focus inside and in ink, so it never merges with the green selected item next to it. */
+nav[aria-label="Pages"] a:focus-visible {
+  outline-color: var(--foreground);
+  outline-offset: -2px;
+}
+/* A search field inside a popup is the popup's focus; its row marks it. */
+[data-slot="model-search"]:focus-visible {
+  outline: none;
+}
+
+/* Touch targets of at least 44px on phones and on any touch screen, such as a tablet. A mouse keeps the dense sizes. */
+@media (max-width: 639px), (pointer: coarse) {
+  [data-slot="button"],
+  [data-slot="dropdown-menu-trigger"],
+  [data-slot="model-picker"],
+  [data-slot="native-select-face"],
+  select[data-slot="native-select"],
+  input[data-slot="input"] {
+    min-height: 2.75rem;
+  }
+  /* Only text fields grow to 16px, which keeps iOS from zooming on focus; buttons keep the dense type of their content. */
+  input[data-slot="input"] {
+    font-size: 1rem;
+  }
+  [data-slot="button"]:has(> svg:only-child) {
+    min-width: 2.75rem;
+  }
+  [data-slot="tabs-list"] {
+    height: 2.75rem;
+  }
+  details > summary {
+    min-height: 2.75rem;
+  }
+  [data-slot="switch"]::after {
+    inset-block: -0.875rem;
+  }
+}
+
+/* A text field's keyboard focus is one ring on its border, not a border change plus a ring around it. */
+input[data-slot="input"]:focus-visible {
+  outline-offset: -1px;
+  box-shadow: none;
+  border-color: transparent;
+}
+
+/* A rejected value has one treatment: a bordeaux border, and bordeaux instead of green for its keyboard focus. */
+input[data-slot="input"][aria-invalid="true"] {
+  border-color: var(--bordeaux);
+  box-shadow: none;
+}
+input[data-slot="input"][aria-invalid="true"]:focus-visible {
+  outline-color: var(--bordeaux);
+}
+
+/* Phones read at arm's length: the root grows so body text is 14px and metadata 13px; spacing grows with it. */
+@media (max-width: 639px) {
+  html {
+    font-size: 107.7%;
+  }
+}
+
+/* On phones tiles sit two per row, and a lone last tile is a band: label and fact on the left, the value at the right. */
+@media (max-width: 639px) {
+  [data-slot="tiles"] > [data-slot="tile"]:last-child:nth-child(odd) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 1rem;
+    align-items: center;
+  }
+  [data-slot="tiles"] > [data-slot="tile"]:last-child:nth-child(odd) > :nth-child(2) {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    margin-top: 0;
   }
 }

@@ -4,9 +4,9 @@ import { api } from "./_generated/api";
 import schema from "./schema";
 import { connectProject, fixtureBot, modules, testTokenKey } from "./test.setup";
 
-const admin = { adminSecret: "test-admin-secret" };
+const admin = { credential: "test-admin-secret" };
 
-beforeEach(() => vi.stubEnv("ADMIN_SECRET", admin.adminSecret));
+beforeEach(() => vi.stubEnv("ADMIN_SECRET", admin.credential));
 afterEach(() => vi.unstubAllEnvs());
 
 // A project with `jobs` leased review jobs, at least one, a transcript with a file and one without, and a leased finding command.
@@ -76,7 +76,7 @@ describe("data export", () => {
 
   it("rejects a wrong admin secret", async () => {
     const t = await seeded(1);
-    await expect(t.query(api.admin.exportManifest, { adminSecret: "wrong" })).rejects.toThrow(/unauthorized/);
-    await expect(t.query(api.admin.exportPage, { adminSecret: "wrong", table: "reviewJobs", cursor: null })).rejects.toThrow(/unauthorized/);
+    await expect(t.query(api.admin.exportManifest, { credential: "wrong" })).rejects.toThrow(/unauthorized/);
+    await expect(t.query(api.admin.exportPage, { credential: "wrong", table: "reviewJobs", cursor: null })).rejects.toThrow(/unauthorized/);
   });
 });

@@ -22,8 +22,9 @@ import { Diagnostics, type DiagnosticInput } from "../diagnostics/recorder";
 import { serve } from "./http";
 import { openPublications, type Publications } from "./publications";
 import { developmentEndpoint, developmentPort, verificationRequest } from "./schema";
-import { assessVerification, recoverPrevious } from "./verification";
+import { assessVerification, capturedSinks, claimFixture, recoverPrevious } from "./verification";
 import { makeDiffCatalog } from "../diffCatalog";
+import { makeFindingCatalog } from "../findingCatalog";
 import { openWorkspace } from "../sandbox/workspace";
 
 const emptyState = (): DevelopmentState => ({ jobs: [], findings: [], usage: [], notes: [], diagnostics: [], snapshots: [] });
@@ -38,10 +39,10 @@ it("recovers saved publication before another verification without replaying mod
     const jobs: ClaimedJob[] = [publication, fixtureJob];
     const controller = Controller.of({ ...services.controller, claim: () => Effect.sync(() => jobs.shift() ?? null) });
     const captures = await Effect.runPromise(openPublications(join(directory, "publications.jsonl")));
-    await Effect.runPromise(recoverPrevious(captures).pipe(Effect.provideService(Controller, controller), Effect.provide(services.layers)));
+    await Effect.runPromise(recoverPrevious(capturedSinks(captures)).pipe(Effect.provideService(Controller, controller), Effect.provide(services.layers)));
     expect(services.calls).toContain("complete");
     expect(services.calls.filter((call) => call.startsWith("ack:"))).toHaveLength(result.effects.length);
-    expect(captures.inspect().map((row) => row.kind)).toEqual(["summary", "finding", "label"]);
+    expect(captures.inspect().map((row) => row.kind)).toEqual(["summary", "finding", "label", "summary"]);
     expect(services.calls).toContain("interruptAnalysis");
     expect(services.calls).not.toContain("detect");
     expect(services.calls).not.toContain("validate");
@@ -70,18 +71,36 @@ it("recovers a queued finding command before continuing to an interrupted review
     }),
   });
   const captures: Publications = { inspect: () => [], layer: () => gitlabLayer(services.gitlab) };
-  await Effect.runPromise(recoverPrevious(captures).pipe(Effect.provideService(Controller, controller), Effect.provide(services.layers)));
+  await Effect.runPromise(recoverPrevious(capturedSinks(captures)).pipe(Effect.provideService(Controller, controller), Effect.provide(services.layers)));
   expect(acknowledgements).toEqual(["decision", "label"]);
   expect(services.calls).toEqual(["summary", "label", "interruptAnalysis"]);
   expect(work).toEqual([]);
 });
 
-it("does not enqueue new verification while previous work retains a lease", async () => {
+it("hands back the review GitLab queued for the requested merge request and interrupts other abandoned analysis", async () => {
   const services = testServices();
-  const controller = Controller.of({ ...services.controller, ready: () => Effect.succeed([fixtureJob]) });
+  const requested: ClaimedJob = { ...fixtureJob, _id: "requested-job" as Id<"reviewJobs">, gitlabProjectId: "100001", mrIid: 7 };
+  const jobs: ClaimedJob[] = [fixtureJob, requested];
+  const controller = Controller.of({ ...services.controller, claim: () => Effect.sync(() => jobs.shift() ?? null), ready: () => Effect.succeed([fixtureJob]) });
   const captures: Publications = { inspect: () => [], layer: () => gitlabLayer(services.gitlab) };
-  await expect(Effect.runPromise(recoverPrevious(captures).pipe(Effect.provideService(Controller, controller), Effect.provide(services.layers))))
-    .rejects.toThrow("Earlier work still holds a lease");
+  const claimed = await Effect.runPromise(recoverPrevious(capturedSinks(captures), { projectId: 100001, mrIid: 7 })
+    .pipe(Effect.provideService(Controller, controller), Effect.provide(services.layers)));
+  expect(claimed?._id).toBe("requested-job");
+  expect(services.calls).toEqual(["interruptAnalysis"]);
+});
+
+it("does not enqueue new verification while previous work retains a lease, unlike the dashboard's sample reviews", async () => {
+  const services = testServices();
+  const state = emptyState();
+  const backend = { inspect: Effect.sync(() => state), enqueue: () => Effect.succeed(fixtureJob._id) };
+  const captures: Publications = { inspect: () => [], layer: () => gitlabLayer(services.gitlab) };
+  const sampleLease = { ...fixtureJob, _id: "sample-job" as Id<"reviewJobs">, status: "running" as const, leaseExpiresAt: Date.now() + 3 * 60 * 60 * 1000 };
+  const claim = (claims: (ClaimedJob | null)[]) => Effect.runPromise(claimFixture({ scenario: "success" }, backend, capturedSinks(captures), "run")
+    .pipe(Effect.provideService(Controller, Controller.of({ ...services.controller, claim: () => Effect.sync(() => claims.shift() ?? null), ready: () => Effect.succeed([sampleLease]) })),
+      Effect.provide(services.layers)));
+  expect((await claim([null, fixtureJob]))._id).toBe(fixtureJob._id);
+  state.jobs.push({ ...fixtureJob, status: "running" });
+  await expect(claim([])).rejects.toThrow("Earlier work still holds a lease");
 });
 
 it("reports a malformed control response without leaking its body or an unhandled rejection", async () => {
@@ -167,6 +186,16 @@ it("accepts OpenRouter models and requires only its token for live checks", () =
   expect(verificationRequest.safeParse({ keys: { OPENROUTER_API_TOKEN: "secret" } }).success).toBe(false);
 });
 
+it("reviews exactly the requested merge request in a GitLab check, with the project's pipeline and no credentials", () => {
+  const mergeRequest = { projectId: 100001, mrIid: 7 };
+  expect(verificationRequest.safeParse({ live: "gitlab", mergeRequest }).success).toBe(true);
+  expect(verificationRequest.safeParse({ live: "gitlab" }).success).toBe(false);
+  expect(verificationRequest.safeParse({ mergeRequest }).success).toBe(false);
+  expect(verificationRequest.safeParse({ live: "gitlab", mergeRequest, scenario: "large-diff" }).success).toBe(false);
+  expect(verificationRequest.safeParse({ live: "gitlab", mergeRequest, model: "google/gemini-3.1-pro-preview" }).success).toBe(false);
+  expect(verificationRequest.safeParse({ live: "gitlab", mergeRequest, keys: { OPENROUTER_API_TOKEN: "secret" } }).success).toBe(false);
+});
+
 it("accepts the persisted fixture defect and every acknowledged captured effect", async () => {
   const result = await Effect.runPromise(buildResult({ jobId: "fixture-job", botUserIds: [3], candidates: stage1Output.parse(fixture.detect).candidates,
     validation: stage2Output.parse(fixture.validate), previous: [], context: fixtureContext, hints: [] }));
@@ -183,14 +212,15 @@ it("accepts the persisted fixture defect and every acknowledged captured effect"
   ], { stages: ["detect", "validate"] })).every(Boolean)).toBe(true);
 });
 
-it("simulates HTTP while running the SDK tool loop and accumulating both responses", async () => {
+it("simulates HTTP while running the SDK tool loop and accumulating tool and submission responses", async () => {
   const usage: UsageSnapshot[] = [];
   const diagnostics: DiagnosticInput[] = [];
   const result = await Effect.runPromise(Effect.gen(function* () {
     const provider = yield* ReviewProvider;
     const checkout = yield* (yield* Git).checkout({ url: fixtureContext.cloneUrl, sha: fixtureJob.headSha, token: "fixture-token" });
+    const diffCatalog = makeDiffCatalog(fixtureContext);
     return yield* provider.run({
-      stage: "detect", workspace: yield* openWorkspace(checkout.path), secrets: [], prompt: "Review the counter fixture", diffCatalog: makeDiffCatalog(fixtureContext),
+      stage: "detect", workspace: yield* openWorkspace(checkout.path, checkout.path, diffCatalog.entries), secrets: [], prompt: "Review the counter fixture", diffCatalog, findingCatalog: makeFindingCatalog([]),
       model: "google/gemini-3.1-pro-preview", effort: "default", schema: stage1Output, toolSchema: stage1Output,
       onUsage: (sample) => Effect.sync(() => { usage.push(sample); }),
     });
@@ -198,6 +228,19 @@ it("simulates HTTP while running the SDK tool loop and accumulating both respons
     Effect.provideService(Diagnostics, { emit: (event) => { diagnostics.push(event); } }), Effect.scoped));
   expect(result.output).toEqual(fixture.detect);
   expect(result.usageConfirmed).toBe(true);
-  expect(usage.at(-1)).toMatchObject({ inputTokens: 200, outputTokens: 20, costUsd: 0, final: true });
-  expect(diagnostics).toContainEqual(expect.objectContaining({ kind: "tool_completed", tool: "read", outcome: "success" }));
+  expect(usage.at(-1)).toMatchObject({ inputTokens: 300, outputTokens: 30, costUsd: 0, final: true });
+  expect(diagnostics).toContainEqual(expect.objectContaining({ kind: "tool_completed", tool: "read_instruction", outcome: "success" }));
+});
+
+it("fails the scripted review of a checkout without the fixture defect", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "fred-local-empty-checkout-"));
+  try {
+    await expect(Effect.runPromise(Effect.gen(function* () {
+      const diffCatalog = makeDiffCatalog(fixtureContext);
+      return yield* (yield* ReviewProvider).run({
+        stage: "detect", workspace: yield* openWorkspace(directory, directory, diffCatalog.entries), secrets: [], prompt: "Review the counter fixture", diffCatalog, findingCatalog: makeFindingCatalog([]),
+        model: "google/gemini-3.1-pro-preview", effort: "default", schema: stage1Output, toolSchema: stage1Output, onUsage: () => Effect.void,
+      });
+    }).pipe(Effect.provide(FixtureProvider("success")), Effect.provideService(Diagnostics, { emit: () => {} }), Effect.scoped))).rejects.toThrow();
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

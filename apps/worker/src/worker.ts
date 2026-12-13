@@ -1,4 +1,4 @@
-import { Effect, Queue } from "effect";
+import { Clock, Effect, Queue, Result } from "effect";
 import { WorkerConfig } from "./config";
 import { Controller, type QueueState } from "./controller";
 import { runFindingCommand } from "./runFindingCommand";
@@ -36,17 +36,31 @@ export const worker = (shutdown: AbortSignal) => Effect.gen(function* () {
   yield* controller.ready();
   yield* Queue.offer(wake, undefined);
   yield* Effect.logInfo("FRED worker connected and waiting for reviews");
+  let requestId = 0;
+  let claimPending = false;
+  yield* Effect.forkScoped(Effect.gen(function* () {
+    while (!shutdown.aborted) {
+      yield* Effect.sleep("1 minute");
+      if (!shutdown.aborted && !claimPending && (yield* controller.isConnected)) {
+        yield* controller.reportPresence(yield* Clock.currentTimeMillis).pipe(Effect.ignore);
+      }
+    }
+  }));
   while (!shutdown.aborted || active.size > 0) {
     yield* Queue.take(wake);
-    if (shutdown.aborted) continue;
-    if (!(yield* controller.isConnected)) continue;
     while (!shutdown.aborted && active.size < config.WORKER_CONCURRENCY && (yield* controller.isConnected)) {
-      const job = yield* controller.claim().pipe(Effect.catch((error) => Effect.gen(function* () {
-        yield* Effect.logWarning(`Controller claim failed; retrying after reconnect window: ${failureLine(classifyFailure(error, config.secrets))}`);
+      const retrying = claimPending;
+      if (!retrying) requestId = Math.max(requestId + 1, yield* Clock.currentTimeMillis);
+      claimPending = true;
+      const result = yield* Effect.result(controller.claim(requestId));
+      if (Result.isFailure(result)) {
+        yield* Effect.logWarning(`Controller claim ${requestId} failed, retrying in 10 seconds: ${failureLine(classifyFailure(result.failure, config.secrets))}`);
         yield* Effect.sleep("10 seconds");
-        yield* Queue.offer(wake, undefined);
-        return null;
-      })));
+        continue;
+      }
+      claimPending = false;
+      const job = result.success;
+      if (!job && retrying) continue;
       if (!job) break;
       active.add(job._id);
       yield* Effect.forkScoped((job.kind === "finding_command" ? runFindingCommand(job) : runJob(job)).pipe(Effect.onExit(() => Effect.sync(() => {

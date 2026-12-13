@@ -13,6 +13,7 @@ import { fixtureEnvironment } from "../src/fixtures";
 import { ReviewProvider } from "../src/provider";
 import { runJob } from "../src/runJob";
 import { gitlabLayer, testServices } from "../src/testLayers";
+import { makeUsage } from "../src/usage";
 import { worker } from "../src/worker";
 
 const url = process.env.FRED_E2E_URL;
@@ -24,7 +25,7 @@ const setAdminAuth: unknown = Reflect.get(admin, "setAdminAuth");
 if (typeof setAdminAuth !== "function") throw new Error("Convex fixture client lacks admin authentication");
 setAdminAuth.call(admin, key);
 const client = new ConvexClient(url, { unsavedChangesWarning: false });
-const controller = makeController(client, "e2e-worker", "e2e-worker");
+const controller = makeController(client, { url, workerSecret: "e2e-worker", workerId: "e2e-worker" });
 const auth = { workerSecret: "e2e-worker" };
 const projectToken = "e2e-project-token";
 const bot = { id: 901, username: "project_1_bot_e2e" };
@@ -70,7 +71,7 @@ it("runs reviews of four MRs concurrently while usage, diagnostics, heartbeats a
     let started = 0;
     const config = yield* readConfig(fixtureEnvironment({ WORKER_SECRET: "e2e-worker", WORKER_CONCURRENCY: "4" }));
     const service = Controller.of({ ...controller,
-      claim: () => controller.claim().pipe(Effect.tap((job) => Effect.sync(() => { if (job) claimed.push(requiredJob(job)); }))),
+      claim: (requestId) => controller.claim(requestId).pipe(Effect.tap((job) => Effect.sync(() => { if (job) claimed.push(requiredJob(job)); }))),
       forJob: (job) => {
         const control = controller.forJob(job);
         return { ...control, complete: () => control.complete().pipe(Effect.tap(() => Effect.sync(() => { if (++completed === 4) shutdown.abort(); }))) };
@@ -149,4 +150,22 @@ it("expires lost analysis and creates a fresh attempt through a deliberate webho
   const report = await admin.query(state, {});
   expect(report.jobs.find((row) => row._id === job._id)).toMatchObject({ status: "failed", usageIncomplete: true });
   expect(report.jobs.find((row) => row._id === replacement._id)?.status).toBe("done");
+});
+
+it("charges and confirms equal usage once per detector without clearing an accounting gap", async () => {
+  await enqueue(40);
+  const job = requiredJob(await Effect.runPromise(controller.claim()));
+  const control = controller.forJob(job);
+  await Effect.runPromise(control.markUsageIncomplete("Missing earlier cost"));
+  for (const stageId of ["security", "correctness", "security"]) {
+    const usage = await Effect.runPromise(makeUsage(job, control, { stage: "detect", stageId }, "vendor/model"));
+    await Effect.runPromise(usage.observe({ inputTokens: 100, cachedInputTokens: 20, cacheCreationInputTokens: 0, outputTokens: 10, costUsd: 0.003, final: true }));
+  }
+  const report = await admin.query(state, {});
+  expect(report.jobs.find((row) => row._id === job._id)).toMatchObject({
+    costMicroUsd: 6000, usageConfirmedStages: ["security", "correctness"], usageIncomplete: true,
+  });
+  expect(report.usage.filter((row) => row.jobId === job._id)).toMatchObject([
+    { stage: "detect", stageId: "security" }, { stage: "detect", stageId: "correctness" },
+  ]);
 });

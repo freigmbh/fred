@@ -4,6 +4,7 @@ import { Context, type Effect, type Scope } from "effect";
 import { z } from "zod";
 import type { WorkerError } from "./errors";
 import type { DiffCatalog } from "./diffCatalog";
+import type { FindingCatalog } from "./findingCatalog";
 import type { Workspace } from "./sandbox/workspace";
 
 // Cumulative observations within one fresh provider session, never a promise of exact billed usage.
@@ -19,9 +20,11 @@ export const usageSnapshot = z.object({
 export type UsageSnapshot = z.infer<typeof usageSnapshot>;
 
 // Facts of one HTTP response within a stage. `generationId` is OpenRouter's response id, `provider` the routed upstream provider.
+// `nativeFinishReason` is that provider's own finish reason and `error` what OpenRouter reported inside the choice, as sent;
+// the SDK's response carries neither.
 export type TranscriptTurn = {
   at: number; latencyMs: number; httpStatus: number;
-  generationId?: string; model?: string; provider?: string; finishReason?: string; usage?: unknown;
+  generationId?: string; model?: string; provider?: string; finishReason?: string; nativeFinishReason?: string; error?: unknown; usage?: unknown;
 };
 
 // An assistant message as OpenRouter sent it. The transcript keeps it when the SDK rejects the response or the message itself,
@@ -39,6 +42,7 @@ export type StageInput<A> = {
   stage: "detect" | "validate";
   workspace: Workspace;
   diffCatalog: DiffCatalog;
+  findingCatalog: FindingCatalog;
   prompt: string;
   model: string;
   effort: z.infer<typeof modelEffort>;

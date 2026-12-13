@@ -53,6 +53,32 @@ function usage(lease: Awaited<ReturnType<typeof running>>["lease"]) {
 }
 
 describe("claim and leases", () => {
+  it("replays one live assignment and ignores late requests after the worker advances", async () => {
+    const t = await setup();
+    const first = { ...request, requestId: Date.now() };
+    for (const mrIid of [1, 2, 3]) await t.mutation(internal.enqueue.enqueue, { ...trigger, mrIid, ...delivery() });
+    const job = await t.mutation(api.jobs.claim, first);
+    expect(job?.mrIid).toBe(1);
+    vi.setSystemTime(Date.now() + 25_000);
+    expect(await t.mutation(api.jobs.claim, first)).toMatchObject({ _id: job?._id, leaseToken: job?.leaseToken, leaseExpiresAt: job?.leaseExpiresAt });
+    expect(await t.mutation(api.jobs.claim, { ...request, requestId: Date.now() })).toMatchObject({ mrIid: 2 });
+    expect(await t.mutation(api.jobs.claim, first)).toBeNull();
+    expect((await t.query(api.jobs.listQueued, auth)).map((row) => row.status)).toEqual(["running", "running", "queued"]);
+  });
+
+  it("leaves a lost claim to expire once when its reply never reaches the worker", async () => {
+    const t = await setup();
+    await t.mutation(internal.enqueue.enqueue, { ...trigger, ...delivery() });
+    const lost = { ...request, requestId: Date.now() };
+    await t.mutation(api.jobs.claim, lost);
+    await t.mutation(internal.enqueue.enqueue, { ...trigger, headSha: "B", ...delivery() });
+    expect(await t.mutation(api.jobs.claim, { ...request, workerId: "two" })).toBeNull();
+    vi.setSystemTime(Date.now() + LEASE_MS);
+    expect(await t.mutation(api.jobs.claim, lost)).toBeNull();
+    expect(await t.mutation(api.jobs.claim, { ...request, requestId: Date.now() })).toMatchObject({ headSha: "B" });
+    expect(await t.run((ctx) => ctx.db.query("mrNotes").collect())).toHaveLength(1);
+  });
+
   it("atomically gives two workers one job", async () => {
     const t = await setup();
     await t.mutation(internal.enqueue.enqueue, { ...trigger, ...delivery() });
@@ -209,6 +235,8 @@ describe("durable publication", () => {
     await t.mutation(api.jobs.saveResult, { ...lease, resultJson: JSON.stringify(result) });
     if (summaryPosted) await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "summary" });
     await t.mutation(api.jobs.supersede, lease);
+    const events = await t.run((ctx) => ctx.db.query("diagnosticEvents").collect());
+    expect(events.map((row) => JSON.parse(row.eventJson))).toContainEqual(expect.objectContaining({ kind: "superseded", reason: "review_outdated" }));
     const findings = await t.run((ctx) => ctx.db.query("findings").collect());
     expect(findings).toHaveLength(3);
     expect(findings[0]?.status).toBe(summaryPosted ? "posted" : "pending");
@@ -238,7 +266,8 @@ describe("usage snapshots", () => {
     const { lease } = await running(t);
     const event = usage(lease);
     const first = await t.mutation(api.jobs.recordUsage, event);
-    expect(await t.mutation(api.jobs.recordUsage, event)).toBe(first);
+    expect(await t.mutation(api.jobs.recordUsage, { ...event, stageId: "detect" })).toBe(first);
+    await expect(t.mutation(api.jobs.recordUsage, { ...event, stageId: "another" })).rejects.toThrow(/reused/);
     await expect(t.mutation(api.jobs.recordUsage, { ...event, costUsd: 1 })).rejects.toThrow(/reused/);
     expect(await t.run((ctx) => ctx.db.query("usageEvents").collect())).toMatchObject([{ month: "2026-09", day: "2026-09-01", costUsd: 0.42, rolledUp: true }]);
     expect(await t.run((ctx) => ctx.db.query("usageDaily").collect())).toMatchObject([
@@ -252,19 +281,19 @@ describe("usage snapshots", () => {
     const { lease } = await running(t);
     await t.mutation(api.jobs.recordUsage, usage(lease));
     expect(await t.run((ctx) => ctx.db.get(lease.jobId))).toMatchObject({ firstUsageDay: "2026-09-01" });
-    await t.mutation(api.jobs.recordUsage, { ...usage(lease), eventKey: "validate:1", stage: "validate", costUsd: 0.08, inputTokens: 5 });
+    await t.mutation(api.jobs.recordUsage, { ...usage(lease), stageId: "security", eventKey: "security:1" });
     await t.mutation(api.jobs.recordUsage, { ...usage(lease), eventKey: "validate:2", stage: "validate", model: "other", costUsd: 0.5 });
     expect(await t.run((ctx) => ctx.db.query("usageDaily").collect())).toMatchObject([
-      { model: "m", costMicroUsd: 500_000, inputTokens: 15, reviews: 1 },
+      { model: "m", costMicroUsd: 840_000, inputTokens: 20, cachedInputTokens: 4, outputTokens: 6, reviews: 1 },
       { model: "other", costMicroUsd: 500_000, inputTokens: 10, reviews: 0 },
     ]);
-    expect(await t.run((ctx) => ctx.db.query("usageMonthly").collect())).toMatchObject([{ month: "2026-09", costMicroUsd: 1_000_000, inputTokens: 25, reviews: 1 }]);
+    expect(await t.run((ctx) => ctx.db.query("usageMonthly").collect())).toMatchObject([{ month: "2026-09", costMicroUsd: 1_340_000, inputTokens: 30, reviews: 1 }]);
   });
 
   it("rejects invalid amounts and provider mismatches before insertion", async () => {
     const t = await setup();
     const { lease } = await running(t);
-    for (const invalid of [{ inputTokens: -1 }, { outputTokens: 1.5 }, { costUsd: -1 }, { costUsd: Infinity }, { provider: "claude" as const }]) {
+    for (const invalid of [{ stageId: " " }, { inputTokens: -1 }, { outputTokens: 1.5 }, { costUsd: -1 }, { costUsd: Infinity }, { provider: "claude" as const }]) {
       await expect(t.mutation(api.jobs.recordUsage, { ...usage(lease), ...invalid })).rejects.toThrow();
     }
     expect(await t.run((ctx) => ctx.db.query("usageEvents").collect())).toHaveLength(0);
@@ -381,7 +410,7 @@ describe("deliberate failed-review recovery", () => {
     await t.mutation(api.jobs.ackPublication, { ...finalOwner, effectKey: "label" });
     await t.mutation(api.jobs.complete, finalOwner);
     expect(await t.run((ctx) => ctx.db.query("usageEvents").collect())).toHaveLength(1);
-    expect(await retry("after-completion")).toEqual({ result: "duplicate" });
+    expect(await retry("recover-2")).toEqual({ result: "duplicate" });
   });
 
   it("rechecks policy before reopening failed publication and preserves it on denial", async () => {

@@ -9,6 +9,7 @@
  */
 
 import type * as admin from "../admin.js";
+import type * as adminAccess from "../adminAccess.js";
 import type * as adminAuth from "../adminAuth.js";
 import type * as adminModels from "../adminModels.js";
 import type * as adminProjects from "../adminProjects.js";
@@ -16,12 +17,14 @@ import type * as botAvatar from "../botAvatar.js";
 import type * as openrouterCatalog from "../openrouterCatalog.js";
 import type * as crons from "../crons.js";
 import type * as dataExport from "../dataExport.js";
+import type * as developers from "../developers.js";
 import type * as diagnostics from "../diagnostics.js";
 import type * as diagnosticCapture from "../diagnosticCapture.js";
 import type * as enqueue from "../enqueue.js";
 import type * as gitlab from "../gitlab.js";
 import type * as gitlabApi from "../gitlabApi.js";
 import type * as gitlabConfig from "../gitlabConfig.js";
+import type * as gitlabOAuth from "../gitlabOAuth.js";
 import type * as findingLifecycle from "../findingLifecycle.js";
 import type * as findingCommands from "../findingCommands.js";
 import type * as findingCommandWebhook from "../findingCommandWebhook.js";
@@ -40,10 +43,13 @@ import type * as policy from "../policy.js";
 import type * as policyInput from "../policyInput.js";
 import type * as projectTokens from "../projectTokens.js";
 import type * as reviewFailures from "../reviewFailures.js";
+import type * as sessions from "../sessions.js";
 import type * as settings from "../settings.js";
+import type * as sizeLabels from "../sizeLabels.js";
 import type * as stale from "../stale.js";
 import type * as tokenVault from "../tokenVault.js";
 import type * as transcripts from "../transcripts.js";
+import type * as viewer from "../viewer.js";
 import type * as workerAuth from "../workerAuth.js";
 
 import type {
@@ -54,6 +60,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   admin: typeof admin;
+  adminAccess: typeof adminAccess;
   adminAuth: typeof adminAuth;
   adminModels: typeof adminModels;
   adminProjects: typeof adminProjects;
@@ -61,12 +68,14 @@ declare const fullApi: ApiFromModules<{
   openrouterCatalog: typeof openrouterCatalog;
   crons: typeof crons;
   dataExport: typeof dataExport;
+  developers: typeof developers;
   diagnostics: typeof diagnostics;
   diagnosticCapture: typeof diagnosticCapture;
   enqueue: typeof enqueue;
   gitlab: typeof gitlab;
   gitlabApi: typeof gitlabApi;
   gitlabConfig: typeof gitlabConfig;
+  gitlabOAuth: typeof gitlabOAuth;
   findingLifecycle: typeof findingLifecycle;
   findingCommands: typeof findingCommands;
   findingCommandWebhook: typeof findingCommandWebhook;
@@ -85,10 +94,13 @@ declare const fullApi: ApiFromModules<{
   policyInput: typeof policyInput;
   projectTokens: typeof projectTokens;
   reviewFailures: typeof reviewFailures;
+  sessions: typeof sessions;
   settings: typeof settings;
+  sizeLabels: typeof sizeLabels;
   stale: typeof stale;
   tokenVault: typeof tokenVault;
   transcripts: typeof transcripts;
+  viewer: typeof viewer;
   workerAuth: typeof workerAuth;
 }>;
 

@@ -33,6 +33,9 @@ function sample(validator: ValidatorJson): unknown {
   }
 }
 
+// Public functions that run before anyone holds a credential. GitLab's answer is what signIn checks; sessions.test.ts covers it.
+const openByDesign = ["sessions:config", "sessions:signIn"];
+
 function isPublicFunction(value: unknown): value is Registered {
   return typeof value === "function" && "isPublic" in value && value.isPublic === true
     && "exportArgs" in value && typeof value.exportArgs === "function";
@@ -45,7 +48,7 @@ it("every public function rejects a wrong secret before it reads anything", asyn
     if (path.includes("/_generated/")) continue;
     const moduleName = path.replace(/^\.\//, "").replace(/\.ts$/, "");
     for (const [name, fn] of Object.entries(await load() as Record<string, unknown>)) {
-      if (!isPublicFunction(fn)) continue;
+      if (!isPublicFunction(fn) || openByDesign.includes(`${moduleName}:${name}`)) continue;
       const args = sample(JSON.parse(fn.exportArgs())) as Record<string, unknown>;
       const call = fn.isQuery ? t.query(makeFunctionReference<"query">(`${moduleName}:${name}`), args)
         : fn.isMutation ? t.mutation(makeFunctionReference<"mutation">(`${moduleName}:${name}`), args)
@@ -54,7 +57,8 @@ it("every public function rejects a wrong secret before it reads anything", asyn
       checked.push(`${moduleName}:${name}`);
     }
   }
-  expect(checked).toEqual(expect.arrayContaining(["jobs:claim", "findingCommands:prepare", "transcripts:store", "admin:overview", "admin:connectProject"]));
+  expect(checked).toEqual(expect.arrayContaining(["jobs:claim", "findingCommands:prepare", "transcripts:store", "admin:overview", "admin:connectProject", "admin:setAdmin",
+    "sessions:viewer", "sessions:signOut", "viewer:overview"]));
 });
 
 it("matches a secret only when one is configured and every character agrees", () => {

@@ -26,8 +26,10 @@ const mergeRequestEvent = z.object({
     action: z.string().optional(),
     oldrev: z.string().nullish(),
     last_commit: z.object({ id: z.string() }),
+    source_project_id: z.number().nullish(),
+    source_branch: z.string().optional(),
   }),
-  changes: z.object({ reviewers: reviewerChange }).optional(),
+  changes: z.object({ reviewers: reviewerChange, target_branch: z.object({ previous: z.string().nullish(), current: z.string().nullish() }).optional() }).optional(),
   reviewers: z.array(reviewer).optional(),
 });
 
@@ -44,6 +46,18 @@ export function parseWebhook(body: unknown) {
     return { kind: "invalid", reason } as const;
   }
   return { kind: "merge_request", event: parsed.data } as const;
+}
+
+// What a size label must count for a merge request event that can change the MR's diff: the delivered commit when the MR is
+// opened, pushed to, or retargeted, and the source branch on reopen, because GitLab sends the reopen event with the diff from
+// before the MR was closed and refreshes the diff afterwards. Undefined for any other event.
+export function sizeLabelHead(event: MergeRequestEvent) {
+  const { action, oldrev, last_commit, source_project_id, source_branch } = event.object_attributes;
+  if (action === "reopen") {
+    return source_project_id == null || source_branch === undefined ? undefined : { sourceProjectId: String(source_project_id), sourceBranch: source_branch };
+  }
+  const changed = action === "open" || (action === "update" && (Boolean(oldrev) || event.changes?.target_branch !== undefined));
+  return changed ? last_commit.id : undefined;
 }
 
 // Returns the review request for bot `botId` in one merge request event, or undefined. MRs authored by `botId` or any of

@@ -1,11 +1,11 @@
-import { modelEffort, modelSelection, reasoningEffort } from "@fred/contracts";
+import { modelEffort, modelSelection, openRouterApiUrl, reasoningEffort } from "@fred/contracts";
 import { OpenRouter } from "@openrouter/sdk";
 import type { Model } from "@openrouter/sdk/models";
 import { OpenRouterError } from "@openrouter/sdk/models/errors";
 import { ConvexError } from "convex/values";
 import { internal } from "./_generated/api";
 import { action } from "./_generated/server";
-import { adminAuth, requireAdmin } from "./adminAuth";
+import { adminAuth, requireAdminAction } from "./adminAuth";
 
 // The review catalog entry for SDK model metadata, or null for a model that cannot run text reviews with local tools.
 export function toReviewModel(model: Model) {
@@ -31,10 +31,10 @@ export function toReviewModel(model: Model) {
 export const refreshModels = action({
   args: adminAuth,
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdminAction(ctx, args.credential);
     const fetchedAt = Date.now();
     const client = new OpenRouter({
-      serverURL: "https://openrouter.ai/api/v1", timeoutMs: 30_000, retryConfig: { strategy: "none" },
+      serverURL: openRouterApiUrl, timeoutMs: 30_000, retryConfig: { strategy: "none" },
       debugLogger: { group() {}, groupEnd() {}, log() {} },
     });
     const models = new Map<string, NonNullable<ReturnType<typeof toReviewModel>>>();

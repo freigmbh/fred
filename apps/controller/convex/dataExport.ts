@@ -17,10 +17,12 @@ const exportTables = {
   modelCatalog: { pageSize: heavyPage },
   settings: { pageSize: lightPage },
   developers: { pageSize: heavyPage }, // blockedReason
+  sessions: false,
   budgets: { pageSize: lightPage },
   projects: { pageSize: lightPage },
   projectTokens: { pageSize: heavyPage, omit: ["sealedToken"] },
   projectPolicies: { pageSize: lightPage },
+  workers: false,
   reviewJobs: { pageSize: heavyPage, omit: ["leaseToken"] },
   diagnosticSnapshots: { pageSize: heavyPage },
   diagnosticEvents: { pageSize: lightPage }, // eventJson is capped by the diagnosticEvent contract
@@ -57,8 +59,8 @@ function exportRow(table: ExportedTable, doc: Record<string, unknown>) {
 // from here, never hard-coded.
 export const exportManifest = query({
   args: adminAuth,
-  handler: (_ctx, args) => {
-    requireAdmin(args.adminSecret);
+  handler: async (ctx, args) => {
+    await requireAdmin(ctx, args.credential);
     return { formatVersion: "fred-export/1" as const, tables: exportedTables };
   },
 });
@@ -69,7 +71,7 @@ export const exportManifest = query({
 export const exportPage = query({
   args: { ...adminAuth, table: v.union(...exportedTables.map((table) => v.literal(table))), cursor: v.union(v.string(), v.null()) },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const page = await ctx.db.query(args.table).paginate({ cursor: args.cursor, numItems: exportTables[args.table].pageSize });
     return { rows: page.page.map((doc) => exportRow(args.table, doc)), continueCursor: page.continueCursor, isDone: page.isDone };
   },

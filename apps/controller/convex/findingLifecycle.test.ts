@@ -47,6 +47,19 @@ async function setup() {
   return { t, ...fixture, enqueue, next, finish };
 }
 
+it("returns the same command lease on retry and fences it after reassignment", async () => {
+  vi.useFakeTimers();
+  const f = await setup();
+  await f.enqueue("11", "dismiss", f.findingId);
+  const request = { ...claim, requestId: Date.now() };
+  const command = await f.t.mutation(api.jobs.claim, request);
+  if (command?.kind !== "finding_command") throw new Error("expected a command");
+  expect(await f.t.mutation(api.jobs.claim, request)).toEqual(command);
+  vi.setSystemTime(command.leaseExpiresAt);
+  expect(await f.t.mutation(api.jobs.claim, { ...claim, workerId: "other" })).toMatchObject({ leaseGeneration: 2 });
+  expect(await f.t.mutation(api.jobs.claim, request)).toBeNull();
+});
+
 it("dismissal and undo retain history and isolate providers", async () => {
   const f = await setup();
   await f.enqueue("11", "dismiss", `${f.jobId}/0`);

@@ -5,9 +5,10 @@ import { gunzipSync } from "node:zlib";
 import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import { Controller } from "./controller";
-import { ControllerError, GitLabError, ParseError } from "./errors";
+import { CloneError, ControllerError, GitLabError, ParseError } from "./errors";
 import { chatCompletion, fixtureContext, toolCall } from "./fixtures";
-import { GitLab, type ReviewScope } from "./gitlab";
+import { Git } from "./git";
+import { GitLab, makeGitLabReview, type ReviewScope } from "./gitlab";
 import { ReviewProvider } from "./provider";
 import { runOpenRouterStage } from "./providers/openrouter";
 import { runJob, stageDeadline } from "./runJob";
@@ -17,6 +18,20 @@ const controllerFailure = (operation: "jobs:heartbeat" | "jobs:recordUsage" | "j
   new ControllerError({ message: `Controller ${operation} ${reason}`, diagnostic: { category: "controller", controller: { operation, reason, elapsedMs: 1, connected: reason !== "disconnected" } } });
 
 describe("review lifecycle", () => {
+  it("fails before either model runs when the pinned target cannot be fetched", async () => {
+    const test = testServices();
+    const git = Layer.succeed(Git, { checkout: ({ sha }) => sha === fixtureContext.instructionSha
+      ? Effect.fail(new CloneError({ message: "Missing commit" }))
+      : Effect.succeed({ path: "fixtures/review-repos/basic" }) });
+    let summary = "";
+    const control = Layer.succeed(Controller, { ...test.controller, forJob: () => ({ ...test.control,
+      fail: (_reason, message) => { summary = message; return test.control.fail(); },
+    }) });
+    await Effect.runPromise(runJob(fixtureJob).pipe(Effect.provide(git), Effect.provide(control), Effect.provide(test.layers)));
+    expect(summary).toContain("target commit");
+    expect(test.calls).toEqual(["fail"]);
+  });
+
   it("fails oversized metadata in detect before calling a model", async () => {
     const test = testServices();
     const events: DiagnosticEvent[] = [];
@@ -42,14 +57,35 @@ describe("review lifecycle", () => {
 
   it.each([true, false])("asks the controller to skip an unchanged head and analyses only when it refuses (skipped=%s)", async (skipped) => {
     const test = testServices();
-    const unchanged = gitlabLayer({ ...test.gitlab, loadContext: () => Effect.succeed({ ...fixtureContext, reviewDiff: [], unchangedSinceBaseline: true }) });
+    const unchanged = gitlabLayer({ ...test.gitlab, loadContext: () => Effect.succeed({ ...fixtureContext, reviewDiff: [], incremental: true }) });
     const refusing = Layer.succeed(Controller, { ...test.controller, forJob: () => ({ ...test.control,
       skip: () => Effect.sync(() => { test.calls.push("skip"); return { skipped }; }),
     }) });
-    await Effect.runPromise(runJob(fixtureJob).pipe(Effect.provide(unchanged), Effect.provide(refusing), Effect.provide(test.layers)));
+    await Effect.runPromise(runJob(fixtureJob).pipe(Effect.provide(test.layers)));
+    test.calls.length = 0;
+    await Effect.runPromise(runJob({ ...fixtureJob, previousCriteria: test.criteria()! }).pipe(Effect.provide(unchanged), Effect.provide(refusing), Effect.provide(test.layers)));
     expect(test.calls[0]).toBe("skip");
     expect(test.calls.includes("detect")).toBe(!skipped);
     if (!skipped) expect(test.saved()).toContain("did not complete");
+  });
+
+  it("reviews the full MR when an empty comparison follows a change of criteria or an unrecorded baseline", async () => {
+    const test = testServices();
+    const previousReviewedSha = "d".repeat(40);
+    const unchanged = gitlabLayer({ ...test.gitlab, loadContext: () => Effect.succeed({
+      ...fixtureContext, reviewDiff: [], incremental: true, reviewBaseSha: previousReviewedSha,
+    }) });
+    const run = (job: typeof fixtureJob) => Effect.runPromise(runJob(job).pipe(Effect.provide(unchanged), Effect.provide(test.layers)));
+    await run({ ...fixtureJob, previousReviewedSha });
+    expect(test.calls).toContain("detect");
+    const previousCriteria = test.criteria()!;
+    test.calls.length = 0;
+    await run({ ...fixtureJob, previousReviewedSha, previousCriteria, stageModels: {
+      ...fixtureJob.stageModels!, validate: { ...fixtureJob.stageModels!.validate, effort: "high" },
+    } });
+    expect(test.calls).toContain("validate");
+    expect(test.saved()).toContain(fixtureContext.diffRefs.base_sha.slice(0, 8));
+    expect(test.saved()).toContain("criteria changed");
   });
 
   it("redacts the claim's project token from stored failure detail", async () => {
@@ -191,7 +227,7 @@ describe("review lifecycle", () => {
   it("persists validated results before any GitLab publication", async () => {
     const test = testServices();
     await Effect.runPromise(runJob(fixtureJob).pipe(Effect.provide(test.layers)));
-    expect(test.calls).toEqual(["detect", "usage", "confirmUsage", "validate", "usage", "confirmUsage", "save", "summary", "ack:summary", "inline", "ack:finding:0", "label", "ack:label", "complete"]);
+    expect(test.calls).toEqual(["detect", "usage", "confirmUsage", "validate", "usage", "confirmUsage", "save", "summary", "ack:summary", "inline", "ack:finding:0", "label", "ack:label", "link", "complete"]);
     expect(reviewResult.parse(JSON.parse(test.saved()!)).findings[0]?.status).toBe("pending");
   });
 
@@ -202,17 +238,38 @@ describe("review lifecycle", () => {
     await Effect.runPromise(runJob({ ...fixtureJob, gitlabToken: "project-token", gitlabBotUserIds: ["2", "3"] }).pipe(
       Effect.provide(bound), Effect.provide(test.layers),
     ));
-    expect(bindings).toEqual([{ projectId: 1, mrIid: 1, headSha: fixtureJob.headSha, previousReviewedSha: undefined, token: "project-token", botUserIds: [3, 2] }]);
+    expect(bindings).toEqual([{ projectId: 1, mrIid: 1, headSha: fixtureJob.headSha, previousReviewedSha: undefined, checkCriteria: undefined, token: "project-token", botUserIds: [3, 2] }]);
   });
 
   it("resumes saved publication without cloning or calling either provider", async () => {
     const first = testServices();
     await Effect.runPromise(runJob(fixtureJob).pipe(Effect.provide(first.layers)));
     const resumed = testServices();
-    await Effect.runPromise(runJob({ ...fixtureJob, status: "publishing", resultJson: first.saved()!, publicationAcks: [{ key: "summary" }],
+    await Effect.runPromise(runJob({ ...fixtureJob, status: "publishing", resultJson: first.saved()!, publicationAcks: [{ key: "summary", noteId: "note-1" }],
       stageModels: { detect: { model: "retired-model", effort: "low" }, validate: { model: "retired-model", effort: "high" } },
     }).pipe(Effect.provide(resumed.layers)));
-    expect(resumed.calls).toEqual(["inline", "ack:finding:0", "label", "ack:label", "complete"]);
+    expect(resumed.calls).toEqual(["inline", "ack:finding:0", "label", "ack:label", "link", "complete"]);
+  });
+
+  it.each([
+    { target_branch: "release" },
+    { diff_refs: { ...fixtureContext.diffRefs, start_sha: "c".repeat(40) } },
+    { diff_refs: { ...fixtureContext.diffRefs, base_sha: "d".repeat(40) } },
+  ])("stops a saved publication when the target changes at the same head: %j", async (change) => {
+    const first = testServices();
+    await Effect.runPromise(runJob(fixtureJob).pipe(Effect.provide(first.layers)));
+    const resumed = testServices();
+    const { isCurrent } = makeGitLabReview({
+      baseUrl: "https://gitlab.example",
+      fetch: async () => Response.json({
+        web_url: fixtureContext.mrUrl, title: fixtureContext.title, description: null, source_project_id: 1, state: "opened",
+        sha: fixtureJob.headSha, target_branch: fixtureContext.targetBranch, diff_refs: fixtureContext.diffRefs, ...change,
+      }),
+    }, { projectId: 1, mrIid: 1, headSha: fixtureJob.headSha, botUserIds: [3], token: fixtureJob.gitlabToken });
+    await Effect.runPromise(runJob({ ...fixtureJob, status: "publishing", resultJson: first.saved()! }).pipe(
+      Effect.provide(gitlabLayer({ ...resumed.gitlab, isCurrent })), Effect.provide(resumed.layers),
+    ));
+    expect(resumed.calls).toEqual(["supersede"]);
   });
 
   it.each([true, false])("reconciles an uncertain summary before superseding a recovered publication (visible: %s)", async (visible) => {

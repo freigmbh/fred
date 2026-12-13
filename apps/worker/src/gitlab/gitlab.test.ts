@@ -1,16 +1,19 @@
-import { failureSummary, publicationMarker } from "@fred/contracts";
-import { Effect } from "effect";
+import { failureSummary, publicationMarker, reviewLabels } from "@fred/contracts";
+import { Effect, Fiber } from "effect";
+import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import splitRename from "../../../../fixtures/gitlab/synthetic-split-rename.json";
 import nonTextRenames from "../../../../fixtures/gitlab/synthetic-nontext-split-renames.json";
 import omittedRename from "../../../../fixtures/gitlab/synthetic-omitted-split-rename.json";
 import { classifyFailure } from "../diagnostics/failure";
+import { publishResult } from "../publish";
+import { fixtureJob, testServices } from "../testLayers";
 import { positionFor } from "../reviewInput";
-import { makeGitLabReview } from "./index";
+import { makeGitLabMr, makeGitLabReview } from "./index";
 
 // Bot 9 is the project's current FRED bot; bot 7 belonged to a token the project replaced.
 const job = { projectId: 1, mrIid: 2, headSha: "a".repeat(40), botUserIds: [9, 7], token: "fixture-secret" };
-const metadata = { web_url: "https://gitlab.internal/team/repo/-/merge_requests/2", title: "Change", description: null, sha: job.headSha, source_project_id: 1, diff_refs: { base_sha: "b".repeat(40), start_sha: "c".repeat(40), head_sha: job.headSha }, changes_count: "1", state: "opened" };
+const metadata = { web_url: "https://gitlab.internal/team/repo/-/merge_requests/2", title: "Change", description: null, sha: job.headSha, target_branch: "release", source_project_id: 1, diff_refs: { base_sha: "b".repeat(40), start_sha: "c".repeat(40), head_sha: job.headSha }, changes_count: "1", state: "opened" };
 const change = { old_path: "old.ts", new_path: "new.ts", diff: "@@ -1,2 +1,2 @@\n context\n-old\n+new", new_file: false, renamed_file: true, deleted_file: false };
 const rawChange = `diff --git a/old.ts b/new.ts\nsimilarity index 50%\nrename from old.ts\nrename to new.ts\nindex 1234567..abcdef0 100644\n--- a/old.ts\n+++ b/new.ts\n${change.diff}\n`;
 const thread = (id: string, body: string, author = 9) => ({ id, notes: [{ id: 1, body, author: { id: author }, resolvable: true, resolved: false }] });
@@ -23,12 +26,14 @@ const fixture = (respond: (request: Request) => Response) => {
     requests.push(request);
     return respond(request);
   };
-  return { requests, service: makeGitLabReview({ baseUrl: "https://gitlab.internal", fetch: transport }, job), transport };
+  const options = { baseUrl: "https://gitlab.internal", fetch: transport };
+  return { requests, service: makeGitLabReview(options, job), commands: makeGitLabMr(options, job), transport };
 };
 const json = (value: unknown, next = "") => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json", "X-Next-Page": next } });
 const contextResponse = ({ url }: Request) => {
   if (url.pathname.endsWith("/merge_requests/2")) return json(metadata);
   if (url.pathname.endsWith("/projects/1")) return json({ http_url_to_repo: "https://gitlab.internal/team/repo.git" });
+  if (url.pathname.endsWith("/projects/1/repository/branches/release")) return json({ commit: { id: "f".repeat(40) } });
   if (url.pathname.endsWith("/diffs")) return json([change]);
   if (url.pathname.endsWith("/discussions")) return json([]);
   if (url.pathname.endsWith("/versions")) return json([{ head_commit_sha: job.headSha, base_commit_sha: metadata.diff_refs.base_sha }]);
@@ -148,7 +153,7 @@ describe("GitLab review context", () => {
     });
     const service = makeGitLabReview({ baseUrl: "https://gitlab.internal", fetch: transport }, { ...job, previousReviewedSha: baselineSha });
     const context = (await Effect.runPromise(service.loadContext()))!;
-    expect(context).toMatchObject({ unchangedSinceBaseline: true, reviewDiff: [], reviewBaseSha: baselineSha, hints: [] });
+    expect(context).toMatchObject({ incremental: true, reviewDiff: [], reviewBaseSha: baselineSha, hints: [] });
   });
 
   it("skips GitLab's empty diff versions when finding the previous review's baseline", async () => {
@@ -163,7 +168,7 @@ describe("GitLab review context", () => {
     });
     const service = makeGitLabReview({ baseUrl: "https://gitlab.internal", fetch: transport }, { ...job, previousReviewedSha: baselineSha });
     const context = (await Effect.runPromise(service.loadContext()))!;
-    expect(context).toMatchObject({ unchangedSinceBaseline: true, reviewBaseSha: baselineSha, hints: [] });
+    expect(context).toMatchObject({ incremental: true, reviewBaseSha: baselineSha, hints: [] });
   });
 
   it("reviews the full MR again after a deliberate same-commit re-request", async () => {
@@ -231,6 +236,31 @@ describe("GitLab review context", () => {
     expect(error.message).toContain("new.ts");
   });
 
+  it.each(["retargeted", "unchanged", "unavailable"])("rechecks the target after a file count mismatch: %s", async (target) => {
+    let reads = 0;
+    const { service } = fixture((request) => {
+      if (request.url.pathname.endsWith("/diffs")) return json([]);
+      if (request.url.pathname.endsWith("/merge_requests/2") && ++reads === 2) {
+        if (target === "unavailable") return new Response(null, { status: 404 });
+        if (target === "retargeted") return json({ ...metadata, target_branch: "main", changes_count: "0" });
+      }
+      return contextResponse(request);
+    });
+    const input = Effect.runPromise(service.loadContext());
+    if (target === "retargeted") await expect(input).resolves.toBeUndefined();
+    else await expect(input).rejects.toThrow("expected 1 files, received 0");
+  });
+
+  it.each([
+    { target_branch: "main" },
+    { diff_refs: { ...metadata.diff_refs, start_sha: "e".repeat(40) } },
+  ])("returns an outdated context when the target changes during loading: %j", async (changed) => {
+    let reads = 0;
+    const { service } = fixture((request) => request.url.pathname.endsWith("/merge_requests/2") && ++reads === 2
+      ? json({ ...metadata, ...changed }) : contextResponse(request));
+    expect(await Effect.runPromise(service.loadContext())).toBeUndefined();
+  });
+
   it.each([
     { sha: "d".repeat(40) },
     { diff_refs: { ...metadata.diff_refs, base_sha: "d".repeat(40) } },
@@ -282,6 +312,46 @@ describe("GitLab publication", () => {
     expect(publicationMarker(key)).toBe(`<!-- fred-review:${Buffer.from(key).toString("base64url")} -->`);
   });
 
+  it.each([429, 504])("checks for a late summary when retargeted after HTTP %i", (status) => Effect.runPromise(Effect.gen(function* () {
+    const test = testServices();
+    let attempts = 0;
+    let retargeted = false;
+    const { service } = fixture(({ url, init }) => {
+      if (url.pathname.endsWith("/labels")) return json(Object.values(reviewLabels).map((name) => ({ name })));
+      if (url.pathname.endsWith("/merge_requests/2")) {
+        retargeted = attempts > 0;
+        return json({ ...metadata, target_branch: retargeted ? "main" : metadata.target_branch });
+      }
+      if (init?.method === "POST") return ++attempts === 1 ? new Response(null, { status }) : json({ id: 1, body: "Summary", author: { id: 9 } });
+      if (retargeted && status === 504) return json([{ id: 1, body: publicationMarker(`${fixtureJob._id}:summary`), author: { id: 9 } }]);
+      return json([]);
+    });
+    const run = yield* publishResult(fixtureJob, {
+      target: { branch: metadata.target_branch, baseSha: metadata.diff_refs.base_sha, startSha: metadata.diff_refs.start_sha },
+      findings: [], findingDecisions: [], effects: [{ kind: "summary", key: "summary", body: "Summary", findingIndexes: [] }],
+    }, test.control, service).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    yield* Fiber.join(run);
+    expect(attempts).toBe(1);
+    expect(test.calls).toEqual(status === 504 ? ["ack:summary", "supersede"] : ["supersede"]);
+  }).pipe(Effect.provide(TestClock.layer({})))));
+
+  it("supersedes a resumed label before looking up missing labels on a retargeted MR", async () => {
+    const test = testServices();
+    const { service, requests } = fixture(({ url }) => url.pathname.endsWith("/labels")
+      ? json([])
+      : json({ ...metadata, target_branch: "main" }));
+    await Effect.runPromise(publishResult({ ...fixtureJob, publicationAcks: [{ key: "summary", noteId: "1" }] }, {
+      target: { branch: metadata.target_branch, baseSha: metadata.diff_refs.base_sha, startSha: metadata.diff_refs.start_sha },
+      findings: [], findingDecisions: [], effects: [
+        { kind: "summary", key: "summary", body: "Summary", findingIndexes: [] },
+        { kind: "label", key: "label", label: reviewLabels.clean, removeLabel: reviewLabels.findings },
+      ],
+    }, test.control, service));
+    expect(requests.map(({ url, init }) => `${init?.method} ${url.pathname}`)).toEqual(["GET /api/v4/projects/1/merge_requests/2"]);
+    expect(test.calls).toEqual(["supersede"]);
+  });
+
   it("finds an uncertain summary by its own author and marker without posting", async () => {
     const marker = publicationMarker("job:summary");
     const { service, requests } = fixture(({ url }) => url.searchParams.get("page") === "1"
@@ -293,47 +363,47 @@ describe("GitLab publication", () => {
 
   it("reconciles a summary its former bot posted instead of posting a duplicate", async () => {
     const marker = publicationMarker("job:summary");
-    const { service, requests } = fixture(() => json([{ id: 3, body: `Summary\n\n${marker}`, author: { id: 7 } }]));
+    const { commands: service, requests } = fixture(() => json([{ id: 3, body: `Summary\n\n${marker}`, author: { id: 7 } }]));
     expect(await Effect.runPromise(service.publishSummary({ marker: "job:summary", body: "Summary" }))).toEqual({ noteId: "3" });
     expect(requests.map(({ init }) => init?.method)).toEqual(["GET"]);
   });
 
   it("reconciles its marker across every page and ignores a marker copied by another author", async () => {
     const marker = publicationMarker("job:effect");
-    const { service, requests } = fixture(({ url }) => url.searchParams.get("page") === "1" ? json([thread("forged", marker, 123)], "2") : json([thread("own", marker)]));
+    const { commands: service, requests } = fixture(({ url }) => url.searchParams.get("page") === "1" ? json([thread("forged", marker, 123)], "2") : json([thread("own", marker)]));
     expect(await Effect.runPromise(service.publishDiscussion({ marker: "job:effect", body: "Finding" }))).toEqual({ discussionId: "own", noteId: "1" });
     expect(requests).toHaveLength(2);
     expect(requests.every(({ init }) => init?.method === "GET" && init.redirect === "error")).toBe(true);
   });
 
   it("fails incomplete discussion pagination instead of posting a possible duplicate", async () => {
-    const { service, requests } = fixture(() => new Response("[]", { headers: { "Content-Type": "application/json" } }));
+    const { commands: service, requests } = fixture(() => new Response("[]", { headers: { "Content-Type": "application/json" } }));
     await expect(Effect.runPromise(service.publishDiscussion({ marker: "job:effect", body: "Finding" }))).rejects.toMatchObject({ _tag: "GitLabError" });
     expect(requests).toHaveLength(1);
   });
 
   it("cannot resolve a thread authored outside the project's FRED bots", async () => {
-    const { service, requests } = fixture(() => json(thread("human", "Human finding", 123)));
+    const { commands: service, requests } = fixture(() => json(thread("human", "Human finding", 123)));
     await expect(Effect.runPromise(service.resolveDiscussion({ discussionId: "human", marker: "resolve", body: "Fixed" }))).rejects.toMatchObject({ _tag: "GitLabError" });
     expect(requests).toHaveLength(1);
   });
 
   it("resolves a discussion its former bot opened, replying as the current bot", async () => {
-    const { service, requests } = fixture(({ init }) => json(init?.method === "POST" ? { id: 2, body: "Fixed", author: { id: 9 } } : thread("former", "Finding", 7)));
+    const { commands: service, requests } = fixture(({ init }) => json(init?.method === "POST" ? { id: 2, body: "Fixed", author: { id: 9 } } : thread("former", "Finding", 7)));
     await Effect.runPromise(service.resolveDiscussion({ discussionId: "former", marker: "resolve", body: "Fixed" }));
     expect(requests.map(({ init }) => init?.method)).toEqual(["GET", "POST", "PUT"]);
   });
 
   it("recovers a posted resolution reply without posting it again", async () => {
     const existing = thread("own", publicationMarker("resolve"));
-    const { service, requests } = fixture(() => json(existing));
+    const { commands: service, requests } = fixture(() => json(existing));
     await Effect.runPromise(service.resolveDiscussion({ discussionId: "own", marker: "resolve", body: "Fixed" }));
     expect(requests.map(({ init }) => init?.method)).toEqual(["GET", "PUT"]);
   });
 
   it.each(["project", "group"])("sets an existing %s label without creating labels", async (kind) => {
     const labels = ["clean", "findings"].map((suffix) => ({ name: `fred-review::${suffix}`, is_project_label: kind === "project" }));
-    const { service, requests } = fixture(({ url }) => url.pathname.endsWith("/labels") ? json(labels) : json(metadata));
+    const { commands: service, requests } = fixture(({ url }) => url.pathname.endsWith("/labels") ? json(labels) : json(metadata));
     await Effect.runPromise(service.setLabel("clean"));
     expect(requests.map(({ url, init }) => `${init?.method} ${url.pathname}`)).toEqual([
       "GET /api/v4/projects/1/labels", "PUT /api/v4/projects/1/merge_requests/2",
@@ -343,13 +413,13 @@ describe("GitLab publication", () => {
 
   it("verifies the labels once per claim", async () => {
     const labels = ["clean", "findings"].map((suffix) => ({ name: `fred-review::${suffix}` }));
-    const { service, requests } = fixture(({ url }) => url.pathname.endsWith("/labels") ? json(labels) : json(metadata));
+    const { commands: service, requests } = fixture(({ url }) => url.pathname.endsWith("/labels") ? json(labels) : json(metadata));
     await Effect.runPromise(service.ensureLabels().pipe(Effect.andThen(service.setLabel("findings"))));
     expect(requests.filter(({ url }) => url.pathname.endsWith("/labels"))).toHaveLength(1);
   });
 
   it("fails a missing label without creating it or labelling the MR", async () => {
-    const { service, requests } = fixture(() => json([{ name: "fred-review::clean", is_project_label: true }, { name: "codex-review::findings", is_project_label: false }]));
+    const { commands: service, requests } = fixture(() => json([{ name: "fred-review::clean", is_project_label: true }, { name: "codex-review::findings", is_project_label: false }]));
     await expect(Effect.runPromise(service.setLabel("clean"))).rejects.toMatchObject({ _tag: "LabelMissing" });
     expect(requests.every(({ init }) => init?.method === "GET")).toBe(true);
   });

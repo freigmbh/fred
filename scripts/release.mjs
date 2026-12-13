@@ -64,8 +64,10 @@ export function collectChanges(git, range) {
   });
 }
 
+export const sortReleases = (names) => names.filter((name) => releaseTag.test(name ?? '')).sort(compareVersions);
+
 // Release tags oldest first, or with `['--merged', 'HEAD']` only those HEAD contains.
-const releaseTags = (git, filter = []) => output(git, ['tag', '--list', 'v*', ...filter]).split('\n').filter((tag) => releaseTag.test(tag)).sort(compareVersions);
+const releaseTags = (git, filter = []) => sortReleases(output(git, ['tag', '--list', 'v*', ...filter]).split('\n'));
 
 // The checkout's version for `pnpm fred --version`: its release tag, or the next version as a dev prerelease, such as
 // 0.3.2-dev.4+g1a2b3c4 four changes past v0.3.1. Uncommitted changes add `.dirty` to the build metadata.

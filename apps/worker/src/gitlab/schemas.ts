@@ -3,7 +3,7 @@ import { z } from "zod";
 export const diffRefs = z.object({ base_sha: z.string().min(1), start_sha: z.string().min(1), head_sha: z.string().min(1) });
 export const mergeRequest = z.object({
   web_url: z.string().url(), title: z.string(), description: z.string().nullable(), sha: z.string().min(1),
-  source_project_id: z.number().int().positive().nullable(),
+  target_branch: z.string().min(1), source_project_id: z.number().int().positive().nullable(),
   diff_refs: diffRefs.nullable(), changes_count: z.string().optional(), state: z.string(),
 });
 export const diff = z.object({

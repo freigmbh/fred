@@ -7,7 +7,7 @@ import { failureLine, failureTrace, journalLine } from "./diagnostics/journal";
 import { ConfigError, type ControllerError } from "./errors";
 import type { MrScope } from "./gitlab";
 
-type Outcome = "failed" | "interrupted";
+type Outcome = "failed" | "interrupted" | "queued" | "superseded";
 
 // The values redacted from everything a claim writes: the worker's own secrets and the claim's project token.
 export const claimSecrets = (claim: ClaimedWork) => WorkerConfig.useSync((config) => secretValues({}, [...config.secrets, claim.gitlabToken]));
@@ -19,7 +19,7 @@ export const claimCorrelation = (claim: ClaimedWork) => {
 };
 
 // The claim's MR, bound to its project token. Every bot user the project ever had counts as FRED.
-const mrScope = (claim: ClaimedWork): MrScope => ({
+export const mrScope = (claim: ClaimedWork): MrScope => ({
   projectId: Number(claim.gitlabProjectId), mrIid: claim.mrIid, token: claim.gitlabToken,
   botUserIds: [...new Set([claim.gitlabBotUserId, ...claim.gitlabBotUserIds])].map(Number),
 });

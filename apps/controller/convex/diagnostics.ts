@@ -79,6 +79,7 @@ async function jobReport(ctx: QueryCtx, job: Doc<"reviewJobs">) {
     mrIid: job.mrIid, headSha: job.headSha, previousReviewedSha: job.previousReviewedSha ?? null, provider: job.provider, status: job.status,
     triggeredBy: job.triggeredBy, failureReason: job.failureReason ?? null, failureText: job.denialReason ?? null,
     stageModels: stageModels.success ? stageModels.data : null,
+    retryAt: job.retryAt ?? null, retryCount: job.retryCount ?? 0,
     createdAt: job._creationTime, claimedAt: job.claimedAt ?? null, completedAt: job.completedAt ?? null,
     workerId: job.workerId ?? null, leaseGeneration: job.leaseGeneration ?? 0, leaseExpiresAt: job.leaseExpiresAt ?? null,
     snapshot: snapshot ? { ...snapshot, ...(job.status === "done" ? { phase: "complete" as const } : {}) } : null,

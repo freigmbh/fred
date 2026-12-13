@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { backendImage, composeConfig } from './compose.mjs';
+import { gitlabCompose, startGitLab } from './gitlab.mjs';
 import { clean, lock, parseArguments, openRouterKey } from './index.mjs';
 import { snapshot } from './snapshot.mjs';
 import { planClean } from './instances.mjs';
@@ -85,6 +86,7 @@ test('only the OpenRouter token leaves the host env file for an explicit live ch
     await mkdir(join(directory, 'apps/worker'), { recursive: true });
     await writeFile(join(directory, 'apps/worker/.env'), 'OPENROUTER_API_TOKEN=router-token\nGITLAB_BOT_TOKEN_CLAUDE=gitlab-secret\n');
     assert.deepEqual(await openRouterKey(directory, undefined, {}), {});
+    assert.deepEqual(await openRouterKey(directory, 'gitlab', {}), {});
     assert.deepEqual(await openRouterKey(directory, 'openrouter', {}), { OPENROUTER_API_TOKEN: 'router-token' });
     assert.deepEqual(await openRouterKey(directory, 'openrouter', { OPENROUTER_API_TOKEN: 'environment-token', WORKER_SECRET: 'private' }), { OPENROUTER_API_TOKEN: 'environment-token' });
     await rm(join(directory, 'apps/worker/.env'));
@@ -142,6 +144,18 @@ test('clean untags legacy images by name so a shared image keeps other tags, and
   } finally { console.log = log; await rm(directory, { recursive: true, force: true }); }
 });
 
+test('one command at a time creates and sets up the shared GitLab', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'fred-dev-gitlab-'));
+  try {
+    const calls = [];
+    const docker = async (args) => { calls.push(args.slice(5).join(' ')); return ''; };
+    const unlock = await lock(directory);
+    await assert.rejects(startGitLab({ docker, lock }, directory), /Another local FRED command owns/);
+    await unlock();
+    assert.deepEqual(calls, ['ps --all -q']);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test('releasing a lock leaves a lock another process acquired in its place alone', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'fred-dev-lock-'));
   try {
@@ -164,7 +178,7 @@ test('local containers expose only loopback ports and keep fixture endpoints ins
   assert.equal(config.services.bootstrap.environment.FRED_TOKEN_KEY, 'vault');
   assert.equal(Object.hasOwn(config.services.worker.environment, 'FRED_TOKEN_KEY'), false);
   assert.deepEqual(config.services.worker.cap_drop, ['ALL']);
-  for (const service of Object.values(config.services)) {
+  for (const service of [...Object.values(config.services), ...Object.values(gitlabCompose({ rootPassword: 'root' }).services)]) {
     for (const port of service.ports ?? []) assert.ok(port.startsWith('127.0.0.1:'));
     assert.equal(service.privileged, undefined);
     assert.equal(Object.hasOwn(service.environment, 'OPENROUTER_API_TOKEN'), false);
@@ -176,7 +190,9 @@ test('invalid live selections fail before Docker starts and any vendor model can
     ['verify', '--live', 'other'], ['verify', '--bot', 'claude'], ['up', '--live', 'openrouter'],
     ['verify', '--live', 'openrouter', '--scenario', 'provider-failure'], ['verify', '--model', 'unnamespaced'],
     ['verify', '--effort', 'invented'], ['clean', '--live', 'openrouter'],
+    ['verify', '--live', 'gitlab', '--scenario', 'large-diff'], ['verify', '--live', 'gitlab', '--model', 'vendor/model'], ['up', '--live', 'gitlab'],
   ]) assert.throws(() => parseArguments(args));
+  assert.deepEqual(parseArguments(['verify', '--live', 'gitlab', '--json']).flags, { '--live': 'gitlab', '--json': true });
   assert.deepEqual(parseArguments(['verify', '--live', 'openrouter', '--model', 'google/gemini-3.1-pro-preview', '--effort', 'default', '--json']).flags,
     { '--live': 'openrouter', '--model': 'google/gemini-3.1-pro-preview', '--effort': 'default', '--json': true });
   assert.deepEqual(parseArguments(['verify', '--live', 'openrouter', '--scenario', 'large-diff']).flags,

@@ -9,12 +9,12 @@ let project;
 try {
   project = await fixtureProject(root, 'dev', { url: process.env.CONVEX_SELF_HOSTED_URL, adminKey: process.env.CONVEX_SELF_HOSTED_ADMIN_KEY });
   await project.deploy({ FRED_DEV_ONLY: '1', WORKER_SECRET: process.env.WORKER_SECRET, GITLAB_WEBHOOK_SECRET: process.env.GITLAB_WEBHOOK_SECRET,
-    ADMIN_SECRET: process.env.ADMIN_SECRET, FRED_TOKEN_KEY: process.env.FRED_TOKEN_KEY }, 'enable');
+    ADMIN_SECRET: process.env.ADMIN_SECRET, FRED_TOKEN_KEY: process.env.FRED_TOKEN_KEY, GITLAB_URL: process.env.GITLAB_URL }, 'enable');
   await project.run('dev:seed');
   await project.run('dev:seedDashboard');
   await project.run('dev:connectFixture');
   try {
-    await project.run('admin:refreshModels', { adminSecret: process.env.ADMIN_SECRET });
+    await project.run('admin:refreshModels', { credential: process.env.ADMIN_SECRET });
   } catch {
     process.stderr.write('OpenRouter catalog refresh failed. Local verification remains available; retry Refresh catalog in the admin UI.\n');
   }

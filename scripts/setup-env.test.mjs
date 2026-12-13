@@ -164,3 +164,4 @@ test('an unreachable controller reports a generic failure instead of the raw net
   const unreachable = async () => { throw new TypeError('fetch failed: connect ECONNREFUSED 10.0.0.7:3210'); };
   await assert.rejects(controllerEnvironment(values, unreachable), { message: /^Controller request failed\. Check the target/ });
 });
+

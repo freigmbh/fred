@@ -7,18 +7,18 @@ export type Scenario = z.infer<typeof scenario>;
 
 const openRouterKey = z.object({ OPENROUTER_API_TOKEN: z.string().min(1) }).strict();
 
-export const verificationRequest = z.object({
-  live: z.literal("openrouter").optional(),
-  model: modelSelection.shape.model.optional(),
-  effort: modelSelection.shape.effort.optional(),
-  scenario: scenario.default("success"),
-  keys: openRouterKey.optional(),
-}).strict().superRefine((value, ctx) => {
-  if (value.live && value.scenario === "provider-failure") ctx.addIssue({ code: "custom", message: "Provider failure uses synthetic OpenRouter responses" });
-  if (value.live && !value.keys) ctx.addIssue({ code: "custom", message: "Live verification requires the OpenRouter token" });
-  if (!value.live && value.keys) ctx.addIssue({ code: "custom", message: "Synthetic verification does not accept credentials" });
-});
+const requestedReview = z.object({ projectId: z.number().int().positive(), mrIid: z.number().int().positive() }).strict();
+export type RequestedReview = z.infer<typeof requestedReview>;
+
+const pipelineOverrides = { model: modelSelection.shape.model.optional(), effort: modelSelection.shape.effort.optional() };
+
+export const verificationRequest = z.union([
+  z.object({ live: z.undefined().optional(), ...pipelineOverrides, scenario: scenario.default("success") }).strict(),
+  z.object({ live: z.literal("openrouter"), ...pipelineOverrides, scenario: scenario.exclude(["provider-failure"]).default("success"), keys: openRouterKey }).strict(),
+  z.object({ live: z.literal("gitlab"), scenario: z.literal("success").default("success"), mergeRequest: requestedReview }).strict(),
+]);
 export type VerificationRequest = z.infer<typeof verificationRequest>;
+export type CapturedRequest = Exclude<VerificationRequest, { live: "gitlab" }>;
 
 export class DevelopmentError extends Data.TaggedError("DevelopmentError")<{ message: string }> {}
 

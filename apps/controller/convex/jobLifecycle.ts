@@ -1,4 +1,5 @@
-import { diagnosticSnapshot, failureSummary, provider, reviewFailureHeading, type StoredDiagnosticFailure } from "@fred/contracts";
+import { diagnosticSnapshot, failureSummary, provider, reviewFailureHeading, type DiagnosticSnapshot, type StoredDiagnosticFailure } from "@fred/contracts";
+import { internal } from "./_generated/api";
 import { captureJob, capture, readSnapshot, snapshotJsonLimit } from "./diagnosticCapture";
 import type { Doc } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
@@ -18,6 +19,9 @@ export async function jobsWithStatus(ctx: QueryCtx, status: Job["status"], provi
   return groups.flat();
 }
 
+// When a finished job ended: its completion time, or its creation time for a denial at claim, which never completes.
+export const endedAt = (job: Job) => job.completedAt ?? job._creationTime;
+
 async function scheduleJobNote(ctx: MutationCtx, job: Job, key: string, body: string, failureJson?: string) {
   const project = await ctx.db.get(job.projectId);
   if (!project) throw new Error(`job ${job._id} references a missing project`);
@@ -34,7 +38,8 @@ type DenialSubject =
 
 // Records a policy denial: the denied job status at claim, the failure row, the denial comment, and the diagnostic event.
 export async function denyReview(ctx: MutationCtx, subject: DenialSubject, denial: Denial, at: number) {
-  const body = `AI review not run: ${denial.reason}`;
+  const action = "job" in subject && subject.job.retryCount ? "AI review retry blocked" : "AI review not run";
+  const body = `${action}: ${denial.reason}`;
   const event = { kind: "denied", phase: "queue", at, reason: denial.gate } as const;
   if ("job" in subject) {
     const { job } = subject;
@@ -51,12 +56,48 @@ export async function denyReview(ctx: MutationCtx, subject: DenialSubject, denia
   await capture(ctx, { gitlabProjectId: project.gitlabProjectId, projectPath: project.path, mrIid, provider }, event);
 }
 
-// Fails `job` with one failure row, one comment for its lease generation, and the failure snapshot. `diagnosticJson` is the
-// worker's validated snapshot of this generation; without it the job's stored snapshot, `message`, or `reason` explains the failure.
-export async function failJob(ctx: MutationCtx, job: Job, reason: NonNullable<Job["failureReason"]>, message?: string, diagnosticJson?: string) {
-  if (diagnosticJson !== undefined && diagnosticJson.length > snapshotJsonLimit) throw new Error("failure snapshot too large");
-  const snapshot = diagnosticJson === undefined ? readSnapshot(job.diagnosticJson) : diagnosticSnapshot.parse(JSON.parse(diagnosticJson));
-  if (diagnosticJson !== undefined && snapshot?.leaseGeneration !== (job.leaseGeneration ?? 0)) throw new Error("failure lease generation mismatch");
+const retryDelays = [5 * 60_000, 15 * 60_000];
+const maxRetryDelay = 24 * 60 * 60_000;
+
+export function workerSnapshot(job: Job, json: string | undefined) {
+  if (json === undefined) return undefined;
+  if (json.length > snapshotJsonLimit) throw new Error("failure snapshot too large");
+  const snapshot = diagnosticSnapshot.parse(JSON.parse(json));
+  if (snapshot.leaseGeneration !== (job.leaseGeneration ?? 0)) throw new Error("failure lease generation mismatch");
+  return snapshot;
+}
+
+export async function deferRateLimit(ctx: MutationCtx, job: Job, snapshot: DiagnosticSnapshot | undefined) {
+  const count = job.retryCount ?? 0;
+  const delay = retryDelays[count];
+  if (job.provider !== "fred" || job.status !== "running" || job.resultJson !== undefined
+    || snapshot?.failure?.category !== "rate_limit" || (snapshot.phase !== "detect" && snapshot.phase !== "validate")) return null;
+  const at = Date.now();
+  if (job.newerPush) {
+    await ctx.db.patch(job._id, { status: "superseded", completedAt: at });
+    await captureJob(ctx, job, { kind: "superseded", phase: snapshot.phase, at, reason: "new_head" });
+    return "superseded" as const;
+  }
+  if (delay === undefined) return null;
+  const retryAt = Math.max(at + delay, snapshot.failure.retryAfterAt ?? 0);
+  if (retryAt > at + maxRetryDelay) return null;
+  await ctx.db.patch(job._id, {
+    status: "queued", retryCount: count + 1, retryAt, workerId: undefined, leaseExpiresAt: undefined,
+    claimedAt: undefined, previousReviewedSha: undefined, previousCriteria: undefined, usageConfirmedStages: undefined, diagnosticJson: undefined,
+    usageIncomplete: true, usageIncompleteReason: job.usageIncompleteReason ?? `Final ${snapshot.phase} usage is unconfirmed`,
+  });
+  await ctx.scheduler.runAt(retryAt, internal.jobs.releaseRetry, { jobId: job._id, retryAt });
+  if (count === 0) {
+    const when = new Date(retryAt).toISOString().slice(0, 19).replace("T", " ");
+    await scheduleJobNote(ctx, job, noteKeys.jobRetry(job._id),
+      `Provider rate limit reached. FRED will retry automatically after ${when} UTC if commit ${job.headSha.slice(0, 8)} is still current.`);
+  }
+  await captureJob(ctx, job, { kind: "queued", phase: "queue", at, outcome: "retry" });
+  return "queued" as const;
+}
+
+export async function failJob(ctx: MutationCtx, job: Job, reason: NonNullable<Job["failureReason"]>, message?: string, reported?: DiagnosticSnapshot) {
+  const snapshot = reported ?? readSnapshot(job.diagnosticJson);
   const failure: StoredDiagnosticFailure | undefined = snapshot?.failure
     ?? (reason === "timeout" ? { category: "timeout" } : reason === "stale" ? { category: "controller" } : undefined);
   const text = safeText(snapshot?.failure ? failureSummary(snapshot.failure) : message ?? failureSummary(failure ?? { category: "unexpected" }));

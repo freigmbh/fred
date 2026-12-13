@@ -7,6 +7,7 @@ import { fixtureJob, testServices } from "./testLayers";
 import { makeUsage } from "./usage";
 
 type RecordUsage = Parameters<ReturnType<ReturnType<typeof makeController>["forJob"]>["recordUsage"]>[0];
+const detector = { stage: "detect", stageId: "detect" } as const;
 const snapshot: UsageSnapshot = { inputTokens: 100, cachedInputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, costUsd: 0.003, final: false };
 
 describe("observed usage accounting", () => {
@@ -14,7 +15,7 @@ describe("observed usage accounting", () => {
     const test = testServices();
     const records: RecordUsage[] = [];
     const control = { ...test.control, recordUsage: (record: RecordUsage) => { records.push(record); return test.control.recordUsage(); } };
-    const usage = await Effect.runPromise(makeUsage(fixtureJob, control, "detect", "google/model-alias"));
+    const usage = await Effect.runPromise(makeUsage(fixtureJob, control, detector, "google/model-alias"));
     await Effect.runPromise(usage.observe({ ...snapshot, model: "google/resolved-model", final: true }));
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({ provider: "fred", model: "google/resolved-model", stage: "detect", costUsd: 0.003, priceTableVersion: "openrouter-reported-v1" });
@@ -24,7 +25,7 @@ describe("observed usage accounting", () => {
     const test = testServices();
     const records: RecordUsage[] = [];
     const control = { ...test.control, recordUsage: (record: RecordUsage) => { records.push(record); return test.control.recordUsage(); } };
-    const usage = await Effect.runPromise(makeUsage(fixtureJob, control, "detect", "google/model"));
+    const usage = await Effect.runPromise(makeUsage(fixtureJob, control, detector, "google/model"));
     await Effect.runPromise(usage.observe(snapshot));
     await Effect.runPromise(usage.observe({ ...snapshot, inputTokens: 200, outputTokens: 20, costUsd: undefined }));
     await Effect.runPromise(usage.observe({ ...snapshot, inputTokens: 300, outputTokens: 30, costUsd: 0.007, final: true }));
@@ -43,7 +44,7 @@ describe("observed usage accounting", () => {
       if (first) { first = false; return yield* Effect.fail(new ControllerError({ message: "response lost" })); }
       return yield* test.control.recordUsage();
     }) };
-    const usage = await Effect.runPromise(makeUsage(fixtureJob, control, "detect", "gpt-6-astra"));
+    const usage = await Effect.runPromise(makeUsage(fixtureJob, control, detector, "gpt-6-astra"));
     const cachedSnapshot = { ...snapshot, cacheCreationInputTokens: 5 };
     await expect(Effect.runPromise(usage.observe(cachedSnapshot))).rejects.toThrow("response lost");
     await Effect.runPromise(usage.observe(cachedSnapshot));
@@ -56,7 +57,7 @@ describe("observed usage accounting", () => {
 
   it("flags counter resets instead of emitting negative corrections or zero-cost estimates", async () => {
     const test = testServices();
-    const usage = await Effect.runPromise(makeUsage(fixtureJob, test.control, "detect", "gpt-5.6-sol"));
+    const usage = await Effect.runPromise(makeUsage(fixtureJob, test.control, detector, "gpt-5.6-sol"));
     await Effect.runPromise(usage.observe(snapshot));
     await Effect.runPromise(usage.observe({ ...snapshot, inputTokens: 0, outputTokens: 0, final: true }));
     expect(await Effect.runPromise(usage.finish())).toBe(false);

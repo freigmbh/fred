@@ -7,10 +7,10 @@ const openaiPath = "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.04
 
 // One entry per OpenRouter model author, keyed by the segment before the slash in a model ID.
 // Icons are simple-icons paths on a 24 by 24 viewbox. Colors are brand colors; ink-like labs read a token from index.css
-// so they follow the theme (OpenAI is the Codex ink that becomes paper in dark, the gray labs lift one step).
+// so they follow the theme (the gray labs sit on one lightness ladder per theme).
 const labs = {
   anthropic: { label: "Anthropic", color: "#d97757", path: siAnthropic.path },
-  openai: { label: "OpenAI", color: "var(--codex)", path: openaiPath },
+  openai: { label: "OpenAI", color: "var(--lab-openai)", path: openaiPath },
   google: { label: "Google", color: "#4285f4", path: siGooglegemini.path },
   "x-ai": { label: "xAI", color: "var(--lab-xai)", path: xaiPath },
   "meta-llama": { label: "Meta", color: "#0467df", path: siMeta.path },
@@ -30,14 +30,44 @@ export function labInfo(lab: string): { label: string; color: string; path: stri
   return labs[lab as keyof typeof labs] ?? { label: lab, color: "var(--brand)", path: null };
 }
 
-// The model slug without its lab prefix: anthropic/claude-fable-5.1 becomes claude-fable-5.1.
-export function modelName(model: string) {
-  const slash = model.indexOf("/");
-  return slash > 0 ? model.slice(slash + 1) : model;
+// A catalog label without its lab prefix: "OpenAI: GPT-6 Astra" becomes "GPT-6 Astra". Labels without a prefix stay whole.
+export function labelWithoutLab(label: string) {
+  const colon = label.indexOf(": ");
+  return colon < 0 ? label : label.slice(colon + 2);
 }
 
-// The lab segment of an OpenRouter model ID, or null for a legacy ID without one.
+// The model slug without its lab prefix or OpenRouter's "~" alias mark: anthropic/claude-fable-5.1 becomes claude-fable-5.1.
+export function modelName(model: string) {
+  const id = model.replace(/^~/, "");
+  const slash = id.indexOf("/");
+  return slash > 0 ? id.slice(slash + 1) : id;
+}
+
+// A readable name built from the slug, for a model the catalog does not list: qwen3.5-coder becomes "Qwen3.5 Coder",
+// gpt-5.4 becomes "GPT 5.4".
+export function modelTitle(model: string) {
+  return modelName(model).split("-").filter(Boolean)
+    .map((word) => (/^gpt$/i.test(word) ? "GPT" : word.charAt(0).toUpperCase() + word.slice(1))).join(" ");
+}
+
+// Model IDs ordered by display name with each family's newest version first: "Claude Fable Latest", "Claude Fable 5.2",
+// "Claude Fable 5.1", "Claude Fable 5", then the next family. A family is the name without its trailing version or "Latest".
+export function newestFirst(ids: readonly string[], name: (id: string) => string) {
+  const parts = (id: string) => {
+    const match = /^(.*?)\s+(Latest|\d+(?:\.\d+)*)$/.exec(name(id));
+    return match ? { family: match[1] ?? "", version: match[2] ?? "" } : { family: name(id), version: "" };
+  };
+  const older = (x: string, y: string) => (x === y ? 0 : x === "Latest" ? 1 : y === "Latest" ? -1 : x.localeCompare(y, undefined, { numeric: true }));
+  return [...ids].sort((a, b) => {
+    const left = parts(a);
+    const right = parts(b);
+    return left.family.localeCompare(right.family) || older(right.version, left.version);
+  });
+}
+
+// The lab segment of an OpenRouter model ID, without the "~" alias mark, or null for a legacy ID without one.
 export function modelLab(model: string) {
-  const slash = model.indexOf("/");
-  return slash > 0 ? model.slice(0, slash) : null;
+  const id = model.replace(/^~/, "");
+  const slash = id.indexOf("/");
+  return slash > 0 ? id.slice(0, slash) : null;
 }

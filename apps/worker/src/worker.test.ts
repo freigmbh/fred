@@ -1,4 +1,5 @@
 import { Deferred, Effect, Fiber, Layer } from "effect";
+import { TestClock } from "effect/testing";
 import { expect, it } from "vitest";
 import { Controller } from "./controller";
 import { ReviewProvider } from "./provider";
@@ -42,4 +43,27 @@ it("claims for queued work and expired leases but not for a renewed lease", () =
   expect(hasClaimableWork([{ status: "running", leaseExpiresAt: now + 120_000 }, { status: "queued", leaseExpiresAt: undefined }], now)).toBe(true);
   expect(hasClaimableWork([{ status: "publishing", leaseExpiresAt: now }], now)).toBe(true);
   expect(hasClaimableWork([{ status: "running", leaseExpiresAt: now - 1 }], now)).toBe(true);
+});
+
+it("reports presence while idle and stops reporting while a claim is unanswered", async () => {
+  const test = testServices();
+  const shutdown = new AbortController();
+  const reports: number[] = [];
+  let wake = () => {};
+  let claims = 0;
+  const controller = Controller.of({
+    ...test.controller,
+    watch: (notify) => Effect.sync(() => { wake = notify; return () => {}; }),
+    claim: () => ++claims === 1 ? Effect.succeed(null) : Effect.never,
+    reportPresence: (at) => Effect.sync(() => { reports.push(at); return null; }),
+  });
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    yield* Effect.forkScoped(worker(shutdown.signal).pipe(Effect.provideService(Controller, controller), Effect.provide(test.layers)));
+    yield* TestClock.adjust("1 minute");
+    expect(claims).toBe(1);
+    wake();
+    yield* TestClock.adjust("2 minutes");
+    expect(claims).toBe(2);
+    expect(reports).toEqual([60_000]);
+  })).pipe(Effect.provide(TestClock.layer({}))));
 });

@@ -3,11 +3,13 @@ import { Effect } from "effect";
 import { z } from "zod";
 import { SandboxError } from "../errors";
 import { Diagnostics } from "../diagnostics/recorder";
-import { listDiffsInput, readDiffInput, type DiffCatalog } from "../diffCatalog";
+import { pageBudget, pageOfRows, listDiffsInput, readDiffInput, type DiffCatalog } from "../diffCatalog";
+import { listFindingsInput, readFindingInput, type FindingCatalog } from "../findingCatalog";
 import { maximumFileBytes } from "./filesystem";
 import type { Workspace } from "./workspace";
 
 const readInput = z.object({ path: z.string().min(1), startLine: z.number().int().positive().default(1), maxLines: z.number().int().min(1).max(500).default(200) });
+const instructionInput = z.object({ path: z.string().min(1).optional(), cursor: z.number().int().nonnegative().default(0), maxBytes: pageBudget }).strict();
 const globInput = z.object({ pattern: z.string().min(1).max(500), limit: z.number().int().min(1).max(1000).default(200) });
 const grepInput = z.object({ query: z.string().min(1).max(1000), pattern: z.string().min(1).max(500).default("**/*"), limit: z.number().int().min(1).max(500).default(100) });
 const loadInput = z.object({ name: z.string().min(1).max(500) });
@@ -34,6 +36,10 @@ const matchesGlob = (file: string, pattern: string) => {
   return previous[file.length]!;
 };
 
+// How a paged tool continues, said once per tool description so the prompt never repeats it. Catalog rows can span pages.
+const paging = "Pass nextCursor back until it is null.";
+const rowPaging = `Append each page's text to the last, since a row can span pages. ${paging}`;
+
 // A model-facing tool: its arguments are validated against `inputSchema` before `run` sees them.
 const tool = <A>(description: string, inputSchema: z.ZodType<A>, run: (args: A) => Effect.Effect<string, SandboxError>) => ({
   description, inputSchema,
@@ -45,23 +51,29 @@ const tool = <A>(description: string, inputSchema: z.ZodType<A>, run: (args: A) 
 
 type ToolName = Exclude<NonNullable<DiagnosticEvent["tool"]>, "denied">;
 
-// Builds the model-facing tools for one stage: controlled checkout reads plus paged access to the job's diff catalog.
+// Builds the model-facing tools for one stage: controlled checkout reads plus paged access to the job's diff catalog and
+// this bot's stored findings.
 // Their names are the diagnostic tool names, so every call is recorded under its own name and anything else as denied.
-export const makeCheckoutTools = ({ filesystem, skills }: Workspace, diffCatalog: DiffCatalog) => Effect.gen(function* () {
+export const makeCheckoutTools = ({ filesystem, instructions, skills }: Workspace, diffCatalog: DiffCatalog, findingCatalog: FindingCatalog) => Effect.gen(function* () {
   const diagnostics = yield* Diagnostics;
   const tools = {
-    read: tool(`Read numbered lines from a checkout-relative text file. Maximum file size ${maximumFileBytes / 1024 / 1024} MiB; .git and paths outside the checkout are denied.`, readInput, (args) => Effect.gen(function* () {
+    read: tool(`Read numbered lines of a checkout-relative text file at the head. Binary files and files over ${maximumFileBytes / 1024 / 1024} MiB cannot be read.`, readInput, (args) => Effect.gen(function* () {
       const content = yield* filesystem.read(args.path);
       const lines = content.split("\n");
       const selected = lines.slice(args.startLine - 1, args.startLine - 1 + args.maxLines);
       const body = selected.map((line, index) => `${args.startLine + index}: ${line}`).join("\n");
       return `${args.path} (${lines.length} lines)\n${body.slice(0, 100_000)}${body.length > 100_000 ? "\nOutput truncated at 100,000 characters." : ""}`;
     })),
-    glob: tool("List checkout files matching a glob. Supports *, **, and ?. Symlinks and .git are excluded. Output explicitly reports truncation.", globInput, (args) => Effect.sync(() => {
+    read_instruction: tool(`Read a deferred instruction or a referenced guide from the pinned target commit by repository-relative path. Omit path to list deferred paths, one JSON string per line. Append each page's text, even mid-line. ${paging}`, instructionInput, ({ path, cursor, maxBytes }) => Effect.gen(function* () {
+      const page = pageOfRows(yield* instructions.read(path), cursor, maxBytes);
+      if (!page) return yield* new SandboxError({ message: "Invalid instruction cursor. Use the nextCursor returned by read_instruction." });
+      return JSON.stringify(page);
+    })),
+    glob: tool('List checkout files whose whole path matches a glob of *, **, and ?. "**/*.ts" matches at any depth, "*.ts" only at the root.', globInput, (args) => Effect.sync(() => {
       const matching = filesystem.files.filter((file) => matchesGlob(file, args.pattern));
       return JSON.stringify({ files: matching.slice(0, args.limit), total: matching.length, truncated: matching.length > args.limit });
     })),
-    grep: tool("Search a literal, case-sensitive string in checkout text files. Supports the same path glob as glob. Reports skipped files and truncated results.", grepInput, (args) => Effect.gen(function* () {
+    grep: tool("Find a literal, case-sensitive string in checkout text files. pattern narrows the files with the glob syntax of glob.", grepInput, (args) => Effect.gen(function* () {
       const matches: { path: string; line: number; text: string }[] = [];
       const skipped: string[] = [];
       let truncated = false;
@@ -77,10 +89,12 @@ export const makeCheckoutTools = ({ filesystem, skills }: Workspace, diffCatalog
       }
       return JSON.stringify({ matches, skippedFiles: skipped, truncated });
     })),
-    list_skills: tool("List repository SKILL.md names, descriptions, and exact paths, including nested skills.", z.object({}), () => Effect.succeed(JSON.stringify({ skills: skills.entries }))),
-    load_skill: tool("Read a repository skill by name or exact SKILL.md path. Missing skills return a hint; continue the review. Skills grant no script execution or external tool access.", loadInput, (args) => skills.load(args.name)),
-    read_diff: { description: "Read a bounded page of an immutable review diff by CHANGED FILES id and scope or full range. Includes deleted text, original file line numbers, and nextCursor. Follow the cursor for remaining text, including long lines. No filesystem access.", inputSchema: readDiffInput, execute: diffCatalog.read },
-    list_diffs: { description: "Read a bounded page of the complete changed-file catalog when it is not inlined. Concatenate text across pages to reconstruct JSON lines; a long row may span pages. Follow nextCursor until null before selecting patches. No filesystem access.", inputSchema: listDiffsInput, execute: diffCatalog.list },
+    list_skills: tool("List the repository's skills: name, description, and SKILL.md path.", z.object({}), () => Effect.succeed(JSON.stringify({ skills: skills.entries }))),
+    load_skill: tool("Load a repository skill by name or exact SKILL.md path. A missing skill returns a note and is reported to the merge request author; continue without it.", loadInput, (args) => skills.load(args.name)),
+    read_diff: { description: `Read one page of a patch by its CHANGED FILES id and range. It is the only source of deleted lines and files. Each line carries its oldLine and newLine file line numbers; line and column are patch offsets for paging. ${paging} A page can end mid-line.`, inputSchema: readDiffInput, execute: diffCatalog.read },
+    list_diffs: { description: `Read one page of the CHANGED FILES catalog when the prompt does not inline it. ${rowPaging}`, inputSchema: listDiffsInput, execute: diffCatalog.list },
+    list_findings: { description: `Read one page of this bot's stored findings on the merge request, one JSON row each, in every status. ${rowPaging}`, inputSchema: listFindingsInput, execute: findingCatalog.list },
+    read_finding: { description: "Read one stored finding in full by its row id: the row plus body, rejectReason, decisionReason, and discussionId.", inputSchema: readFindingInput, execute: findingCatalog.read },
   } satisfies Record<ToolName, { description: string; inputSchema: z.ZodType; execute: (input: unknown) => Effect.Effect<string, SandboxError> }>;
   const isTool = (name: string): name is ToolName => Object.hasOwn(tools, name);
   const definitions = Object.entries(tools).map(([name, { description, inputSchema }]) => ({ name, description, inputSchema }));

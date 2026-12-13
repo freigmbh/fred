@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dayOf, monthOf, workingDays } from "./month";
+import { dayOf, firstDayAfter, monthOf, workingDays } from "./month";
 
 describe("monthOf", () => {
   it("buckets by the org timezone, not UTC", () => {
@@ -7,6 +7,13 @@ describe("monthOf", () => {
     const ts = Date.UTC(2026, 7, 31, 23, 30);
     expect(monthOf(ts, "UTC")).toBe("2026-08");
     expect(monthOf(ts, "Europe/Berlin")).toBe("2026-09");
+  });
+});
+
+describe("firstDayAfter", () => {
+  it("rolls December over into the next year", () => {
+    expect(firstDayAfter("2026-09")).toBe("2026-10-01");
+    expect(firstDayAfter("2026-12")).toBe("2027-01-01");
   });
 });
 

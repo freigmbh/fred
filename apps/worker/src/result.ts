@@ -2,8 +2,10 @@ import { actionableFindings, decisionReference, dispositionOf, effectKeys, publi
 import { Effect } from "effect";
 import { z } from "zod";
 import type { PreviousFinding } from "./controller";
+import type { InstructionSummary } from "./instructions";
 import { ParseError } from "./errors";
 import { positionFor, type ReviewContext } from "./reviewInput";
+import { previousSummaryNote, summaryBody, threadBody } from "./summary";
 
 type ResultInput = {
   jobId: string;
@@ -14,6 +16,7 @@ type ResultInput = {
   // Every FRED bot user of the project, to link earlier summaries.
   botUserIds: number[];
   hints: string[];
+  instructions?: InstructionSummary;
   // Signs the summary note, so a reader can report an issue against the version that wrote it.
   fredVersion?: string | undefined;
 };
@@ -24,7 +27,7 @@ export const validationToolSchema = stage2Output.extend({
   verdicts: z.array(z.object({
     index: verdict.options[0].shape.index,
     verdict: z.enum(verdict.options.map((option) => option.shape.verdict.value)),
-    reason: verdict.options[1].shape.reason.optional(),
+    reason: verdict.options[1].shape.reason.optional().describe("Required with rejected and duplicate: the evidence, or what it duplicates."),
   })),
 });
 
@@ -56,21 +59,19 @@ export const validateVerdicts = (candidates: Candidate[], validation: Stage2Outp
   catch: (cause) => new ParseError({ message: cause instanceof Error ? cause.message : "Invalid validator relationships" }),
 });
 
-const location = (finding: Finding) => `${finding.file}${finding.line ? `:${finding.line}` : finding.oldLine ? `:old:${finding.oldLine}` : ""}`;
-const findingBody = (finding: Finding) => `**${finding.severity}: ${finding.title}**\n\n${finding.body}\n\n\`${location(finding).replaceAll("`", "")}\``;
-const publishedBody = (finding: Finding, reference: string) => `${findingBody(finding)}\n\nFinding: \`${reference}\`. Dismiss with \`fred dismiss ${reference} <reason>\`.`;
 const decisionBody = (decision: Stage2Output["findingDecisions"][number], reference: string, headSha: string) => {
   const evidence = decision.reason.split(/\r?\n/).map((line) => `> ${line}`).join("\n");
   const verdict = decision.disposition === "fixed" ? `Fixed in ${headSha}.` : "Retracted.";
   const undo = decision.disposition === "retracted" ? ` Undo with \`fred undo ${reference} <reason>\`.` : "";
   return `${verdict}\n\n${evidence}\n\nDecision: \`${reference}\`.${undo}`;
 };
-const earlierFindingLink = (item: PreviousFinding, context: ReviewContext, botUserIds: number[]) => {
+// Where an earlier finding is visible on the MR: its own thread, else the summary of the review that raised it.
+const earlierFindingUrl = (item: PreviousFinding, context: ReviewContext, botUserIds: number[]) => {
   const thread = item.discussionId ? context.discussions.find((candidate) => candidate.id === item.discussionId) : undefined;
   const summaryMarker = publicationMarker(summaryMarkerKey(item.jobId));
   const summaryNote = context.discussions.flatMap((candidate) => candidate.notes).find((note) => note.body.includes(summaryMarker) && botUserIds.includes(note.author.id));
   const noteId = item.noteId ?? thread?.notes[0]?.id ?? item.summaryNoteId ?? summaryNote?.id;
-  return `[${item.reference}](${context.mrUrl}${noteId ? `#note_${noteId}` : ""})`;
+  return `${context.mrUrl}${noteId ? `#note_${noteId}` : ""}`;
 };
 
 export const buildResult = (input: ResultInput) => Effect.gen(function* () {
@@ -79,16 +80,13 @@ export const buildResult = (input: ResultInput) => Effect.gen(function* () {
     const verdict = input.validation.verdicts.find((verdict) => verdict.index === index)!;
     return verdict.verdict === "accepted" ? { ...candidate, status: "pending", disposition: "open" } : { ...candidate, status: verdict.verdict, rejectReason: verdict.reason };
   });
-  const accepted = findings.flatMap((finding, index) => finding.status === "pending" ? [{ finding, index, body: publishedBody(finding, `${input.jobId}/${index}`) }] : []);
-  const inline: PublicationEffect[] = [];
-  const summaryIndexes = accepted.map(({ index }) => index);
-  for (const { finding, index, body } of accepted) {
+  const accepted = findings.flatMap((finding, index) => {
+    if (finding.status !== "pending") return [];
     const position = finding.severity === "nit" ? undefined : positionFor(input.context, finding.file, finding.line, finding.oldLine);
-    if (position) inline.push({ key: effectKeys.finding(index), kind: "finding", findingIndex: index, body, position });
-  }
-  const counts = (severity: Finding["severity"]) => accepted.filter(({ finding }) => finding.severity === severity).length;
-  const hints = [...new Set(input.hints)];
-  const details = accepted.map(({ body }) => body).join("\n\n---\n\n");
+    return [{ finding, index, reference: `${input.jobId}/${index}`, position }];
+  });
+  const threads = accepted.flatMap(({ finding, index, reference, position }): PublicationEffect[] =>
+    position ? [{ key: effectKeys.finding(index), kind: "finding", findingIndex: index, body: threadBody(finding, reference), position }] : []);
   const headSha = input.context.diffRefs.head_sha;
   const decisions = input.validation.findingDecisions.map((decision) => {
     const previous = input.previous.find((item) => item._id === decision.findingId)!;
@@ -96,22 +94,24 @@ export const buildResult = (input: ResultInput) => Effect.gen(function* () {
       body: decisionBody(decision, decisionReference(input.jobId, decision.findingId), headSha) };
   });
   const earlier = actionableFindings(input.previous.filter((item) => !decisions.some((decision) => decision.findingId === item._id)));
-  const links = earlier.map((item) => earlierFindingLink(item, input.context, input.botUserIds));
-  const summary = [
-    `FRED review. Reviewed range: \`${input.context.reviewBaseSha}..${headSha}\`.`,
-    `${counts("blocking")} blocking, ${counts("should_fix")} should fix, ${counts("nit")} nits.`,
-    details ? `<details>\n<summary>Confirmed findings, including locations that cannot be posted inline</summary>\n\n${details}\n\n</details>` : "No new confirmed findings.",
-    `${earlier.length} earlier actionable findings remain.${links.length ? ` ${links.join(", ")}` : ""}`,
-    ...decisions.map(({ findingId, body }) => `Earlier finding \`${findingId}\`:\n\n${body}`),
-    ...hints.map((hint) => `Note: ${hint}`),
-    ...(input.fredVersion ? [`<sub>FRED ${input.fredVersion}</sub>`] : []),
-  ].join("\n\n");
-  const effects: PublicationEffect[] = [{ key: effectKeys.summary, kind: "summary", body: summary, findingIndexes: summaryIndexes }, ...inline];
+  const summary = summaryBody({
+    mrUrl: input.context.mrUrl, baseSha: input.context.reviewBaseSha, headSha,
+    findings: accepted.map(({ finding, index, reference, position }) => ({ finding, index, reference, threaded: position !== undefined })),
+    earlier: earlier.map((item) => ({ severity: item.severity, title: item.title, url: earlierFindingUrl(item, input.context, input.botUserIds) })),
+    closed: decisions.map(({ previous, disposition, body }) => ({ title: previous.title, disposition, url: earlierFindingUrl(previous, input.context, input.botUserIds),
+      ...(previous.discussionId ? {} : { detail: body }) })),
+    hints: [...new Set(input.hints)],
+    instructions: input.instructions && { ...input.instructions, branch: input.context.targetBranch, sha: input.context.instructionSha },
+    previousSummaryNoteId: previousSummaryNote(input.context.discussions.flatMap((thread) => thread.notes), input.botUserIds, summaryMarkerKey(input.jobId)),
+    fredVersion: input.fredVersion,
+  });
+  const effects: PublicationEffect[] = [{ key: effectKeys.summary, kind: "summary", body: summary, findingIndexes: accepted.map(({ index }) => index) }, ...threads];
   for (const { findingId, previous, body } of decisions) {
     if (previous.discussionId) effects.push({ key: effectKeys.resolve(findingId), kind: "resolve", findingId, discussionId: previous.discussionId, body });
   }
   const findingDecisions = decisions.map(({ findingId, disposition, reason, expectedDecisionId }) => ({ findingId, disposition, reason, expectedDecisionId }));
   const hasFindings = earlier.length > 0 || accepted.some(({ finding }) => finding.severity !== "nit");
   effects.push({ key: effectKeys.label, kind: "label", label: hasFindings ? reviewLabels.findings : reviewLabels.clean, removeLabel: hasFindings ? reviewLabels.clean : reviewLabels.findings });
-  return yield* Effect.try({ try: () => reviewResult.parse({ findings, findingDecisions, effects }), catch: (cause) => new ParseError({ message: "Invalid publication result", cause }) });
+  const target = { branch: input.context.targetBranch, baseSha: input.context.diffRefs.base_sha, startSha: input.context.diffRefs.start_sha };
+  return yield* Effect.try({ try: () => reviewResult.parse({ target, findings, findingDecisions, effects }), catch: (cause) => new ParseError({ message: "Invalid publication result", cause }) });
 });

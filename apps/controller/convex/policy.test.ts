@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluatePolicy, type PolicyInput } from "./policy";
+import { budgetBalance, evaluatePolicy, type PolicyInput } from "./policy";
 
 const allowed: PolicyInput = {
   maintenanceMode: false,
@@ -43,5 +43,21 @@ describe("evaluatePolicy", () => {
 
   it("denies at exactly the budget", () => {
     expect(evaluatePolicy({ ...allowed, monthSpendUsd: 3000 })).toMatchObject({ allowed: false });
+  });
+});
+
+describe("budgetBalance", () => {
+  it("is exhausted from exactly the budget on, and near from 80% of it", () => {
+    expect(budgetBalance(79, 100)).toEqual({ remainingUsd: 21, overUsd: 0, usedFraction: 0.79, state: "available" });
+    expect(budgetBalance(80, 100)).toMatchObject({ remainingUsd: 20, state: "near" });
+    // 131.84 / 164.8 rounds just below 0.8 as a float; the amounts decide, not the quotient.
+    expect(budgetBalance(131.84, 164.8).state).toBe("near");
+    expect(budgetBalance(100, 100)).toEqual({ remainingUsd: 0, overUsd: 0, usedFraction: 1, state: "exhausted" });
+    expect(budgetBalance(138, 100)).toEqual({ remainingUsd: 0, overUsd: 38, usedFraction: 1.38, state: "exhausted" });
+  });
+
+  it("is exhausted for a budget of zero, which the gate denies before any spend", () => {
+    expect(budgetBalance(0, 0)).toEqual({ remainingUsd: 0, overUsd: 0, usedFraction: 1, state: "exhausted" });
+    expect(evaluatePolicy({ ...allowed, monthSpendUsd: 0, budgetUsd: 0 })).toMatchObject({ allowed: false, gate: "budget_exhausted" });
   });
 });

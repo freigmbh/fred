@@ -3,19 +3,18 @@ import { Cause, Effect, Exit, Fiber, Option } from "effect";
 import type { z } from "zod";
 import { claimCorrelation, claimSecrets, reportFailure, runClaim } from "./claim";
 import { WorkerConfig } from "./config";
-import { Controller, type ClaimedJob } from "./controller";
-import { ConfigError, ParseError, Timeout, type WorkerError } from "./errors";
+import { Controller, type ClaimedJob, type UsageStage } from "./controller";
+import { CloneError, ConfigError, ParseError, Timeout, type WorkerError } from "./errors";
 import { Git } from "./git";
 import { GitLab, type GitLabReview } from "./gitlab";
-import { readInstructions } from "./instructions";
 import { ReviewProvider, type StageTranscript } from "./provider";
 import { detectionPrompt, validationPrompt } from "./prompts";
-import { makeDiffCatalog } from "./diffCatalog";
+import { prepareReview } from "./reviewCriteria";
+import { makeFindingCatalog } from "./findingCatalog";
 import { publishResult } from "./publish";
 import { buildResult, validationSchema, validationToolSchema } from "./result";
-import { openWorkspace } from "./sandbox/workspace";
 import { makeUsage } from "./usage";
-import { rulesSha, transcriptRecord } from "./transcript";
+import { transcriptRecord } from "./transcript";
 import { Diagnostics, makeDiagnosticRecorder } from "./diagnostics/recorder";
 import { classifyFailure } from "./diagnostics/failure";
 import { failureLine, journalLine } from "./diagnostics/journal";
@@ -86,31 +85,36 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
       return { context, selections };
     }));
     if (prepared === undefined) { yield* control.supersede(); return; }
-    const { context, selections } = prepared;
+    const { context: input, selections } = prepared;
+    const checkout = (url: string, sha: string) => git.checkout({ url, sha, token: job.gitlabToken }).pipe(Effect.timeoutOrElse({
+      duration: "5 minutes", orElse: () => Effect.fail(new Timeout({ message: "Checkout exceeded five minutes" })),
+    }));
+    const { head, target } = yield* tracked("checkout", Effect.all({
+      head: checkout(input.cloneUrl, job.headSha),
+      target: checkout(input.targetCloneUrl, input.instructionSha).pipe(Effect.catchTag("CloneError", (cause) =>
+        Effect.fail(new CloneError({ message: "Cannot check out the target commit", cause, diagnostic: { category: "checkout", code: "target_checkout_failed" } })))),
+    }, { concurrency: 2 }));
+    const { context, diffCatalog, workspace, criteria } = yield* tracked("instructions",
+      prepareReview(input, head.path, target.path, selections, job.previousCriteria));
     const contextHints = [...context.hints];
-    if (context.unchangedSinceBaseline) {
+    if (context.incremental && context.reviewDiff.length === 0) {
       if ((yield* control.skip()).skipped) return;
       contextHints.push("No changes since the previous review; earlier findings are validated again because a review that posted some of them did not complete.");
     }
-    const checkout = yield* tracked("checkout", git.checkout({ url: context.cloneUrl, sha: job.headSha, token: job.gitlabToken }).pipe(Effect.timeoutOrElse({
-      duration: "5 minutes", orElse: () => Effect.fail(new Timeout({ message: "Checkout exceeded five minutes" })),
-    })));
-    const { workspace, instructions } = yield* tracked("instructions", Effect.gen(function* () {
-      const workspace = yield* openWorkspace(checkout.path);
-      return { workspace, instructions: yield* readInstructions(workspace.filesystem) };
-    }));
+    const { instructions } = workspace;
     const previous = yield* control.previousFindings();
-    const diffCatalog = makeDiffCatalog(context);
-    const promptInput = { context, botUserIds, instructions, skills: workspace.skills.entries, previous, diffCatalog };
-    const prompted = { reviewRulesSha: rulesSha(instructions.review), ...release, ...(config.FRED_VERSION ? { fredVersion: config.FRED_VERSION } : {}) };
-    const runStage = <A>(stage: "detect" | "validate", renderPrompt: ReturnType<typeof detectionPrompt>, schema: z.ZodType<A>, toolSchema: z.ZodType) => Effect.gen(function* () {
+    const findingCatalog = makeFindingCatalog(previous);
+    const promptInput = { context, botUserIds, instructions, skills: workspace.skills.entries, findingCatalog, diffCatalog };
+    const prompted = { reviewRulesSha: instructions.reviewRulesSha, ...release, ...(config.FRED_VERSION ? { fredVersion: config.FRED_VERSION } : {}) };
+    const runStage = <A>(identity: UsageStage, renderPrompt: ReturnType<typeof detectionPrompt>, schema: z.ZodType<A>, toolSchema: z.ZodType) => Effect.gen(function* () {
+      const { stage } = identity;
       const { model, effort } = selections[stage];
-      const usage = yield* makeUsage(job, control, stage, model);
+      const usage = yield* makeUsage(job, control, identity, model);
       let live: StageTranscript | undefined;
       const outcome = yield* tracked(stage, stageDeadline(Effect.gen(function* () {
         const prompt = yield* renderPrompt;
         const result = yield* provider.run({
-          stage, workspace, diffCatalog, prompt: prompt.text, model, effort, schema, toolSchema, secrets,
+          stage, workspace, diffCatalog, findingCatalog, prompt: prompt.text, model, effort, schema, toolSchema, secrets,
           onUsage: (snapshot) => usage.observe(snapshot),
           ...(job.collectTranscripts ? { onTranscript: (transcript: StageTranscript) => { live = transcript; } } : {}),
         });
@@ -124,15 +128,15 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
       const ledgerConfirmed = yield* usage.finish();
       return { ...outcome, usageConfirmed: ledgerConfirmed && outcome.usageConfirmed };
     });
-    const detection = yield* runStage("detect", detectionPrompt(promptInput), stage1Output, stage1Output);
-    const validation = yield* runStage("validate", validationPrompt(promptInput, detection.output.candidates), validationSchema(detection.output.candidates, previous), validationToolSchema);
+    const detection = yield* runStage({ stage: "detect", stageId: "detect" }, detectionPrompt(promptInput), stage1Output, stage1Output);
+    const validation = yield* runStage({ stage: "validate", stageId: "validate" }, validationPrompt(promptInput, detection.output.candidates), validationSchema(detection.output.candidates, previous), validationToolSchema);
     const hints = [...instructions.hints, ...contextHints, ...detection.hints, ...validation.hints];
-    if (!detection.usageConfirmed || !validation.usageConfirmed) {
+    if (job.usageIncomplete || !detection.usageConfirmed || !validation.usageConfirmed) {
       hints.push("Usage accounting is incomplete for this review; recorded spend may be below the provider bill.");
-      yield* control.markUsageIncomplete("Final provider usage was not confirmed");
+      if (!job.usageIncomplete) yield* control.markUsageIncomplete("Final provider usage was not confirmed");
     }
-    const result = yield* buildResult({ jobId: job._id, candidates: detection.output.candidates, validation: validation.output, previous, context, botUserIds, hints, fredVersion: config.FRED_VERSION });
-    yield* tracked("save", control.saveResult(JSON.stringify(result)));
+    const result = yield* buildResult({ jobId: job._id, candidates: detection.output.candidates, validation: validation.output, previous, context, botUserIds, hints, instructions: instructions.summary, fredVersion: config.FRED_VERSION });
+    yield* tracked("save", control.saveResult(JSON.stringify(result), yield* criteria()));
     yield* tracked("publish", publishResult(job, result, control, gitlab));
   });
 
@@ -141,7 +145,7 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
     heartbeat: control.heartbeat,
     phase: () => diagnostics.snapshot().phase,
     work: (scope) => {
-      const gitlab = gitlabService.forReview({ ...scope, headSha: job.headSha, previousReviewedSha: job.previousReviewedSha });
+      const gitlab = gitlabService.forReview({ ...scope, headSha: job.headSha, previousReviewedSha: job.previousReviewedSha, checkCriteria: job.checkCriteria });
       return (job.resultJson === undefined ? analyse(gitlab, scope.botUserIds) : resume(gitlab, job.resultJson))
         .pipe(Effect.scoped, Effect.provideService(Diagnostics, diagnostics));
     },
@@ -155,10 +159,10 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
       }
       if (error._tag !== "ProviderError" || diagnostics.snapshot().failure === undefined) diagnostics.emit({ kind: "failed", failure });
       const reason = error._tag === "Timeout" ? "timeout" : error._tag === "LabelMissing" ? "label_missing" : "error";
-      yield* control.fail(reason, failureSummary(failure), snapshotJson()).pipe(Effect.catch(() => Effect.sync(() => {
+      const outcome = yield* control.fail(reason, failureSummary(failure), snapshotJson()).pipe(Effect.catch(() => Effect.sync(() => {
         diagnostics.emit({ kind: "diagnostics_dropped", reason: "controller_unavailable" });
       })));
-      return "failed" as const;
+      return outcome ?? "failed" as const;
     }),
   }).pipe(
     Effect.catchDefect((cause) => Effect.gen(function* () {

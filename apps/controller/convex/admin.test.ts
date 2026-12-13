@@ -7,7 +7,7 @@ import { connectProject, delivery, modules, testTokenKey } from "./test.setup";
 import { expireAnalysis } from "./jobLifecycle";
 import { LEASE_MS } from "./lease";
 
-const admin = { adminSecret: "admin-test" };
+const admin = { credential: "admin-test" };
 const auth = { workerSecret: "worker-test" };
 const claim = { ...auth, workerId: "test" };
 const trigger = { provider: "fred" as const, kind: "reviewer_added" as const, deliveryKey: "d1", headSha: "A", mrIid: 1,
@@ -20,7 +20,7 @@ const cleanResult = { findings: [], findingDecisions: [], effects: [
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-09-14T10:00:00Z"));
-  vi.stubEnv("ADMIN_SECRET", admin.adminSecret);
+  vi.stubEnv("ADMIN_SECRET", admin.credential);
   vi.stubEnv("WORKER_SECRET", auth.workerSecret);
   vi.stubEnv("FRED_TOKEN_KEY", testTokenKey);
   vi.stubEnv("FRED_MAINTENANCE_MODE", undefined);
@@ -42,6 +42,21 @@ function usage(lease: Awaited<ReturnType<typeof next>>["lease"], provider: "fred
   return { ...lease, eventKey, provider, model, stage: "detect" as const, inputTokens: 100, cachedInputTokens: 20, outputTokens: 5, costUsd, priceTableVersion: "test" };
 }
 
+it("reports an idle worker without jobs and ignores delayed presence updates", async () => {
+  const t = await setup();
+  const first = { ...claim, requestId: Date.now() };
+  expect((await t.query(api.admin.queue, admin)).workerLastSeenAt).toBeNull();
+  expect(await t.mutation(api.jobs.claim, first)).toBeNull();
+  vi.setSystemTime(Date.now() + 60_000);
+  await t.mutation(api.jobs.reportPresence, { ...claim, sentAt: Date.now() });
+  await t.mutation(api.jobs.reportPresence, { ...claim, sentAt: first.requestId });
+  expect(await t.query(api.admin.queue, admin)).toMatchObject({ rows: [], workerLastSeenAt: Date.now() });
+  vi.setSystemTime(Date.now() + 86_400_001);
+  await t.mutation(internal.stale.failStale, {});
+  expect(await t.mutation(api.jobs.claim, first)).toBeNull();
+  expect((await t.query(api.admin.queue, admin)).workerLastSeenAt).toBeNull();
+});
+
 it("keeps failures after a retry and records enqueue-time denials without a job", async () => {
   const t = await setup();
   await t.mutation(internal.enqueue.enqueue, { ...trigger, ...delivery() });
@@ -57,6 +72,7 @@ it("keeps failures after a retry and records enqueue-time denials without a job"
   const overview = await t.query(api.admin.overview, admin);
   expect(overview.queue).toMatchObject({ queued: 1, running: 0 });
   expect(overview.flags).toEqual({ globalEnabled: true, maintenanceMode: true });
+  expect(overview.lastCompletedAt).toBeNull();
   expect(overview.last7Days).toMatchObject({ failed: 1, denied: 0, deniedAtEnqueue: { maintenance: 1 } });
 
   const { rows, hasMore } = await t.query(api.admin.failures, admin);
@@ -83,7 +99,9 @@ it("lists jobs in flight with their phase, publication progress, and spend", asy
   await t.mutation(api.jobs.saveResult, { ...publishing.lease, resultJson: JSON.stringify(cleanResult) });
   await t.mutation(api.jobs.ackPublication, { ...publishing.lease, effectKey: "summary" });
 
-  const { rows } = await t.query(api.admin.queue, admin);
+  const { rows, summary } = await t.query(api.admin.queue, admin);
+  expect(summary).toEqual({ queued: 1, running: 1, publishing: 1, oldestQueuedAt: rows[0]?.createdAt });
+  expect((await t.query(api.admin.overview, { ...admin, includeQueue: false })).queue).toBeNull();
   expect(rows).toMatchObject([
     { status: "queued", provider: "fred", mrIid: 1, headSha: "B", phase: "queue", claimedAt: null, workerId: null, project: { path: "group/a" }, developer: { username: "dev", displayName: "Developer Name" }, costUsd: 0 },
     { status: "running", provider: "fred", mrIid: 1, headSha: "A", phase: "detect", model: "m", workerId: "test", leaseGeneration: 1, costUsd: 0.5, findings: null, publication: { acknowledged: 0, total: null } },
@@ -200,7 +218,7 @@ it("aggregates spend by day, lab, model, and developer", async () => {
   await t.mutation(api.jobs.recordUsage, usage(b.lease, "fred", "gpt-6-astra", 0.5));
   await t.run(async (ctx) => {
     const developer = await ctx.db.query("developers").withIndex("by_gitlab_user", (q) => q.eq("gitlabUserId", "43")).unique();
-    if (developer) await ctx.db.insert("budgets", { developerId: developer._id, monthlyUsd: 50 });
+    if (developer) await ctx.db.insert("budgets", { developerId: developer._id, monthlyUsd: 0.5 });
   });
 
   const spend = await t.query(api.admin.spend, admin);
@@ -215,8 +233,8 @@ it("aggregates spend by day, lab, model, and developer", async () => {
   expect(spend.monthly).toMatchObject({ costUsd: 3.5, workingDays: { elapsed: 10, total: 22 }, projectedUsd: (3.5 / 10) * 22 });
   expect(spend.monthly.byModel).toMatchObject([{ lab: "anthropic", model: "anthropic/claude-fable-5.1", costUsd: 3 }, { lab: "openai", model: "gpt-6-astra", costUsd: 0.5 }]);
   expect(spend.monthly.byDeveloper).toMatchObject([
-    { username: "dev", displayName: "Developer Name", gitlabUserId: "42", costUsd: 3, budgetUsd: 3000, budgetOverride: false, reviews: 1, blocked: false },
-    { username: null, displayName: null, gitlabUserId: "43", costUsd: 0.5, budgetUsd: 50, budgetOverride: true, reviews: 1 },
+    { username: "dev", displayName: "Developer Name", gitlabUserId: "42", costUsd: 3, budgetUsd: 3000, budgetOverride: false, reviews: 1, blocked: false, budget: { remainingUsd: 2997, state: "available" } },
+    { username: null, displayName: null, gitlabUserId: "43", costUsd: 0.5, budgetUsd: 0.5, budgetOverride: true, reviews: 1, budget: { remainingUsd: 0, overUsd: 0, usedFraction: 1, state: "exhausted" } },
   ]);
   const august = await t.query(api.admin.spend, { ...admin, month: "2026-08" });
   expect(august).toMatchObject({ monthly: { costUsd: 0, byLab: [], byModel: [], byDeveloper: [], workingDays: { elapsed: 21, total: 21 }, perWorkingDayUsd: 0 } });
@@ -234,7 +252,8 @@ it("counts completed reviews, clean labels, and latency for the month", async ()
   await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "summary" });
   await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "label" });
   await t.mutation(api.jobs.complete, lease);
-  const { outcomes } = await t.query(api.admin.overview, admin);
+  const { outcomes, lastCompletedAt } = await t.query(api.admin.overview, admin);
+  expect(lastCompletedAt).toBe(Date.now());
   expect(outcomes).toMatchObject([
     { provider: "fred", done: 1, clean: 1, findingsTotal: 0, latency: { claimP50Ms: 30_000, runP50Ms: 60_000, runMaxMs: 60_000 } },
     { provider: "claude", done: 0, clean: 0, latency: { claimP50Ms: null } },
@@ -256,6 +275,38 @@ it("backfills the outcome of a review completed before outcome rows existed, onc
   expect(await t.mutation(internal.migrations.backfillReviewOutcomes, {})).toMatchObject({ inserted: 0, remaining: false });
   const { outcomes } = await t.query(api.admin.overview, admin);
   expect(outcomes[0]).toMatchObject({ provider: "fred", done: 1, clean: 1 });
+});
+
+async function doneReview(t: Awaited<ReturnType<typeof setup>>, costUsd: number) {
+  await t.mutation(internal.enqueue.enqueue, { ...trigger, ...delivery() });
+  const { lease } = await next(t);
+  await t.mutation(api.jobs.recordUsage, usage(lease, "fred", "m", costUsd));
+  await t.mutation(api.jobs.saveResult, { ...lease, resultJson: JSON.stringify(cleanResult) });
+  await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "summary" });
+  await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "label" });
+  await t.mutation(api.jobs.complete, lease);
+  return lease;
+}
+
+it("counts usage reported after completion in the Reviews totals", async () => {
+  const t = await setup();
+  const lease = await doneReview(t, 2);
+  await t.mutation(api.jobs.recordUsage, usage(lease, "fred", "m", 0.5, "validate:1"));
+  expect(await t.query(api.admin.reviewStats, admin)).toMatchObject({ done: 1, costUsd: 2.5 });
+});
+
+it("backfills the cost of jobs recorded before jobs kept one, idempotently", async () => {
+  const t = await setup();
+  await doneReview(t, 2);
+  await t.run(async (ctx) => {
+    for (const row of await ctx.db.query("reviewJobs").collect()) await ctx.db.patch(row._id, { costMicroUsd: undefined });
+    for (const row of await ctx.db.query("reviewOutcomes").collect()) await ctx.db.patch(row._id, { costMicroUsd: undefined });
+  });
+  expect(await t.query(api.admin.reviewStats, admin)).toMatchObject({ costUsd: 0 });
+
+  expect(await t.mutation(internal.migrations.backfillJobCosts, {})).toMatchObject({ remaining: false });
+  expect(await t.mutation(internal.migrations.backfillJobCosts, {})).toMatchObject({ remaining: false });
+  expect(await t.query(api.admin.reviewStats, admin)).toMatchObject({ done: 1, costUsd: 2 });
 });
 
 it.each([undefined, "denied"] as const)("pages same-timestamp failures without gaps with kind %s", async (kind) => {
@@ -292,6 +343,24 @@ const findingsResult = { findings: [{ file: "src/a.ts", line: 3, severity: "bloc
 // One accepted blocking finding plus a validator reject and a duplicate, which never count by severity.
 const dropped = { file: "src/b.ts", severity: "should_fix", title: "dropped", body: "evidence", rejectReason: "not confirmed" } as const;
 const mixedResult = { ...findingsResult, findings: [...findingsResult.findings, { ...dropped, status: "rejected" }, { ...dropped, status: "duplicate" }] } satisfies ReviewResult;
+
+it("counts a review as clean only when it posted no finding, whatever its label says", async () => {
+  const t = await setup();
+  await t.mutation(internal.enqueue.enqueue, { ...trigger, ...delivery() });
+  const { lease } = await next(t);
+  const nitOnly = {
+    ...findingsResult,
+    findings: [{ file: "src/a.ts", line: 3, severity: "nit", title: "style", body: "evidence", status: "pending" }],
+    effects: [...findingsResult.effects.slice(0, 2), { key: "label", kind: "label", label: "fred-review::clean", removeLabel: "fred-review::findings" }],
+  } satisfies ReviewResult;
+  await t.mutation(api.jobs.saveResult, { ...lease, resultJson: JSON.stringify(nitOnly) });
+  await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "summary" });
+  await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "finding:0", discussionId: "d1" });
+  await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "label" });
+  await t.mutation(api.jobs.complete, lease);
+  const { outcomes } = await t.query(api.admin.overview, admin);
+  expect(outcomes[0]).toMatchObject({ provider: "fred", done: 1, clean: 0, findings: { nit: 1 } });
+});
 
 // Saves mixedResult for a claimed job, acknowledges its effects, and completes it.
 async function completeMixed(t: Awaited<ReturnType<typeof setup>>, lease: Awaited<ReturnType<typeof next>>["lease"]) {
@@ -385,9 +454,39 @@ it("pages finished reviews by limit and window", async () => {
   const page = await t.query(api.admin.reviews, { ...admin, limit: 2 });
   expect(page.rows.map((row) => row.mrIid)).toEqual([3, 2]);
   expect(page.hasMore).toBe(true);
+  // `nextUntil` reaches the older ones; the boundary row comes again, for the caller to drop.
+  expect(page.nextUntil).toBe(page.rows[1]?.endedAt);
+  const older = await t.query(api.admin.reviews, { ...admin, limit: 2, until: page.nextUntil ?? 0 });
+  expect(older.rows.map((row) => row.mrIid)).toEqual([2, 1]);
   const recent = await t.query(api.admin.reviews, { ...admin, since: Date.now() - 90_000 });
   expect(recent.rows.map((row) => row.mrIid)).toEqual([3]);
   expect(recent.hasMore).toBe(false);
+});
+
+it("pages past reviews a filter leaves out to an older match", async () => {
+  const t = await setup();
+  for (const mrIid of [1, 2, 3]) {
+    await t.mutation(internal.enqueue.enqueue, { ...trigger, mrIid, deliveryKey: `d${mrIid}` });
+    const { lease } = await next(t);
+    await t.mutation(api.jobs.fail, { ...lease, failureReason: "error" });
+    vi.advanceTimersByTime(60_000);
+  }
+  await t.run(async (ctx) => {
+    const projectId = (await ctx.db.query("projects").unique())!._id;
+    const developerId = (await ctx.db.query("developers").unique())!._id;
+    await ctx.db.insert("reviewJobs", { projectId, developerId, mrIid: 9, headSha: "A", provider: "codex", status: "failed", failureReason: "timeout",
+      triggeredBy: "42", completedAt: Date.now() - 3_600_000 });
+  });
+  // The newest two failures are FRED's, so the first page matches nothing and still says where to continue.
+  const first = await t.query(api.admin.reviews, { ...admin, provider: "codex", limit: 2 });
+  expect(first).toMatchObject({ rows: [], hasMore: true });
+  const found: number[] = [];
+  for (let until = first.nextUntil, calls = 0; until !== null && calls < 5; calls++) {
+    const page = await t.query(api.admin.reviews, { ...admin, provider: "codex", limit: 2, until });
+    found.push(...page.rows.map((row) => row.mrIid));
+    until = page.nextUntil;
+  }
+  expect([...new Set(found)]).toEqual([9]);
 });
 
 it("totals finished reviews over the whole window, independent of the table's limit", async () => {
@@ -427,6 +526,25 @@ it("returns one review in full with its summary, findings, and ledger rows", asy
     summary: "one finding", phase: "publish",
     findings: [{ severity: "blocking", status: "pending", file: "src/a.ts", line: 3, oldLine: null, title: "bug", rejectReason: null }],
     usage: [{ stage: "detect", model: "anthropic/claude-fable-5.1", costUsd: 1, incomplete: false }],
-    publication: { acknowledged: 0, total: 3 },
+    publication: { acknowledged: 0, total: 3 }, runMs: null,
+    job: { status: "publishing", headSha: job.headSha, triggeredBy: job.triggeredBy, workerId: "test", leaseGeneration: 1, usageIncomplete: false },
   });
+  vi.advanceTimersByTime(90_000);
+  await t.mutation(api.jobs.fail, { ...lease, failureReason: "error" });
+  expect(await t.query(api.admin.review, { ...admin, jobId: job._id })).toMatchObject({ runMs: 90_000 });
+});
+
+it("lists connected projects whose token GitLab rejected or whose expiry has passed", async () => {
+  const t = await setup();
+  expect((await t.query(api.admin.overview, admin)).tokenProblems).toEqual([]);
+  await t.run(async (ctx) => {
+    const token = await ctx.db.query("projectTokens").first();
+    if (token) await ctx.db.patch(token._id, { problem: "GitLab revoked the token." });
+  });
+  expect((await t.query(api.admin.overview, admin)).tokenProblems).toEqual([{ path: "group/a", problem: "GitLab revoked the token." }]);
+  await t.run(async (ctx) => {
+    const token = await ctx.db.query("projectTokens").first();
+    if (token) await ctx.db.patch(token._id, { problem: undefined, expiresAt: "2026-09-14" });
+  });
+  expect((await t.query(api.admin.overview, admin)).tokenProblems).toEqual([{ path: "group/a", problem: "Token expired." }]);
 });

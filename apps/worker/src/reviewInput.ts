@@ -11,9 +11,9 @@ export type Position = Extract<PublicationEffect, { kind: "finding" }>["position
 // The verified MR state one review analyses: the full MR diff, the incremental scope, and existing discussions.
 export type ReviewContext = {
   mrUrl: string; title: string; description: string; reviewBaseSha: string; diffRefs: z.infer<typeof diffRefs>;
-  fullDiff: ReviewFile[]; reviewDiff: ReviewFile[]; discussions: z.infer<typeof discussion>[]; hints: string[]; cloneUrl: string;
-  // True when the incremental comparison against the baseline is empty, so no analysis is needed.
-  unchangedSinceBaseline?: boolean;
+  fullDiff: ReviewFile[]; reviewDiff: ReviewFile[]; discussions: z.infer<typeof discussion>[]; hints: string[];
+  cloneUrl: string; targetCloneUrl: string; targetBranch: string; instructionSha: string;
+  incremental?: boolean;
 };
 
 // One line of patch text as a UTF-16 span, with the one-based file lines it occupies. Hunk headers, metadata,

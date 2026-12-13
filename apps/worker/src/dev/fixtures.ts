@@ -24,7 +24,14 @@ const lastToolResult = async (request: Request) => {
 const call = (name: string, args: unknown): ToolCall => ({ name, arguments: JSON.stringify(args) });
 
 function* basicScript({ stage }: ScriptedStage): Script {
-  yield call("read", { path: "src/counter.ts" });
+  const counter = yield call("read", { path: "src/counter.ts" });
+  if (!counter.includes("input || 1")) throw new Error("The checkout does not hold the fixture's counter defect");
+  const rules = catalogPage.parse(JSON.parse(yield call("read_instruction", { path: "REVIEW.md" })));
+  if (!rules.text.includes("preserve zero")) throw new Error("Missing counter rules from the target commit");
+  if (stage === "validate") {
+    const [row] = catalogPage.parse(JSON.parse(yield call("list_findings", {}))).text.split("\n");
+    if (row && !(yield call("read_finding", { id: z.object({ id: z.string() }).parse(JSON.parse(row)).id })).includes('"body"')) throw new Error("An earlier finding could not be read in full");
+  }
   return call("submit_review", fixture[stage]);
 }
 

@@ -20,6 +20,11 @@ export type ExportManifest = FunctionReturnType<typeof api.admin.exportManifest>
 export type ExportTable = ExportManifest["tables"][number];
 export type ExportRow = FunctionReturnType<typeof api.admin.exportPage>["rows"][number];
 export type TranscriptId = FunctionArgs<typeof api.admin.downloadTranscript>["transcriptId"];
+export type Person = FunctionReturnType<typeof api.admin.access>[number];
+export type SessionConfig = FunctionReturnType<typeof api.sessions.config>;
+export type SignInGrant = FunctionArgs<typeof api.sessions.signIn>;
+export type Viewer = FunctionReturnType<typeof api.sessions.viewer>;
+export type ViewerOverview = NonNullable<FunctionReturnType<typeof api.viewer.overview>>;
 
 export const providers = ["fred", "claude", "codex"] as const satisfies readonly Provider[];
 export const providerLabel: Record<Provider, string> = { fred: "FRED", claude: "Claude", codex: "Codex" };

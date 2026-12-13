@@ -1,156 +1,185 @@
-import { useEffect, useState } from "react";
-import { Box, Page, PageLoading, PageTitle, Section, Tile, Tiles } from "@/components/group";
-import { Progress, ProgressLabel } from "@/components/ui/progress";
+import { TriangleAlertIcon } from "lucide-react";
+import { Link, useSearch } from "@tanstack/react-router";
+import type { ReactNode } from "react";
+import { Box, Page, PageLoading, PageTitle } from "@/components/group";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Empty, MrLink, OwnerName, ProviderMark, Status } from "@/components/marks";
+import { ExpandableRow, useOneOpenRow } from "@/components/expandable-row";
+import { CommitMark, Facts, type FactEntry, MrCell, OwnerName, PhoneRow, PipelineMark, SelectionMark, SeveritySplit, Status } from "@/components/marks";
+import { StageLabels, StageTrack } from "@/components/stage-track";
 import { useAdminQuery } from "@/lib/admin";
 import { api, type Queue as QueueData } from "@/lib/api";
-import { findingsText, shortSha, workerText } from "@/lib/display";
-import { duration, usd } from "@/lib/format";
+import { jobStatusLabel, mrLabel, shortSha, workerText } from "@/lib/display";
+import { ago, duration, sentenceStart, time, usd } from "@/lib/format";
+import { queueElapsed, queueStep, queueWarning, setupSentence } from "@/lib/queue";
+import { useNow } from "@/lib/time";
 
 type Row = QueueData["rows"][number];
 
-const tickMs = 5000;
-const stalledAfterMs = 5 * 60 * 1000;
-
-// Server time advanced by locally measured elapsed time, so ages tick between updates without trusting the browser clock.
-// Elapsed is keyed to the server time it was measured against, so a fresh result never inherits the previous result's age.
-function useNow(serverNow: number) {
-  const [clock, setClock] = useState({ serverNow, elapsed: 0 });
-  useEffect(() => {
-    const started = Date.now();
-    const timer = setInterval(() => setClock({ serverNow, elapsed: Date.now() - started }), tickMs);
-    return () => clearInterval(timer);
-  }, [serverNow]);
-  return serverNow + (clock.serverNow === serverNow ? clock.elapsed : 0);
-}
-
 export function Queue() {
   const queue = useAdminQuery(api.admin.queue, {});
+  const { job } = useSearch({ from: "/queue" });
   const now = useNow(queue?.now ?? 0);
-  if (!queue) return <PageLoading />;
-  const byStatus = (status: Row["status"]) => queue.rows.filter((row) => row.status === status);
-  const [queued, running, publishing] = [byStatus("queued"), byStatus("running"), byStatus("publishing")];
-  const workers = new Set([...running, ...publishing].map((row) => row.workerId)).size;
-  const shared = { now, gitlabUrl: queue.gitlabUrl };
+  if (!queue) return <PageLoading title="Queue" />;
+  const byStatus = statuses.flatMap((status) => queue.rows.filter((row) => row.status === status));
+  const flagged = byStatus.filter((row) => queueWarning(row, now) !== null);
+  const rows = [...flagged, ...byStatus.filter((row) => !flagged.includes(row))];
   return (
     <Page>
-      <PageTitle title="Queue" fact={queue.rows.length === 0 ? "Nothing in flight" : `${queue.rows.length} ${queue.rows.length === 1 ? "job" : "jobs"} in flight`} />
-      <Box>
-        <Tiles columns={5}>
-          <Tile label="queued" value={queued.length} />
-          <Tile label="running" value={running.length} />
-          <Tile label="publishing" value={publishing.length} />
-          <Tile label="oldest queued" value={queued[0] ? duration(now - queued[0].createdAt) : "·"} />
-          <Tile label="workers" value={workers} />
-        </Tiles>
-      </Box>
-      <Section title={`Queued · ${queued.length}`}><QueuedTable rows={queued} {...shared} /></Section>
-      <Section title={`Running · ${running.length}`}><RunningTable rows={running} {...shared} /></Section>
-      <Section title={`Publishing · ${publishing.length}`}><PublishingTable rows={publishing} {...shared} /></Section>
+      <PageTitle title="Queue" fact={rows.length === 0 ? undefined : <Counts rows={rows} flagged={flagged.length} />}>
+        <WorkerStatus lastSeenAt={queue.workerLastSeenAt} now={now} />
+      </PageTitle>
+      <Box>{rows.length === 0 ? <IdleQueue /> : <InFlightTable rows={rows} now={now} gitlabUrl={queue.gitlabUrl} openJob={job} />}</Box>
     </Page>
   );
 }
 
-type StageProps = { rows: Row[]; now: number; gitlabUrl: string | null };
-
-function Worker({ row }: { row: Row }) {
-  return <span className="text-faint">{workerText(row.workerId, row.leaseGeneration)}</span>;
+function WorkerStatus({ lastSeenAt, now }: { lastSeenAt: QueueData["workerLastSeenAt"]; now: number }) {
+  if (lastSeenAt == null) return <Status tone="warn">No worker reporting</Status>;
+  if (now - lastSeenAt >= 2 * 60_000) return <Status tone="warn">Worker last seen {ago(lastSeenAt, now)}</Status>;
+  return <Status tone="ok">Worker online</Status>;
 }
 
-// A running job past its lease is failed as stale by the expiry sweep; a publishing job is re-claimed and recovered.
-// Silence only counts while running, since lastActivityAt tracks model-stage activity and publication acks do not advance it.
-// Before the first activity event the claim time stands in, so a job stuck loading context is not exempt.
-function LeaseWarning({ row, now }: { row: Row; now: number }) {
-  const overdue = row.leaseExpiresAt !== null && row.leaseExpiresAt <= now;
-  const lastSeen = row.lastActivityAt ?? row.claimedAt;
-  const silent = row.status === "running" && lastSeen !== null && now - lastSeen > stalledAfterMs;
-  if (!overdue && !silent) return null;
-  return <Status tone="warn">{overdue ? `lease past due ${duration(now - (row.leaseExpiresAt ?? now))}` : "no activity"}</Status>;
+const statuses = ["queued", "running", "publishing"] as const satisfies readonly Row["status"][];
+
+// "1 queued, 2 running, 1 publishing", each status that has jobs, then how many of them need attention in amber.
+function Counts({ rows, flagged }: { rows: Row[]; flagged: number }) {
+  const parts = statuses.map((status) => [rows.filter((row) => row.status === status).length, jobStatusLabel[status].toLowerCase()] as const).filter(([count]) => count > 0);
+  return (
+    <>
+      {parts.map(([count, word]) => `${count} ${word}`).join(", ")}
+      {flagged ? <span className="ml-3 font-medium text-warning">{flagged} {flagged === 1 ? "needs" : "need"} attention</span> : null}
+    </>
+  );
 }
 
-function QueuedTable({ rows, now, gitlabUrl }: StageProps) {
-  if (rows.length === 0) return <Empty>Nothing queued.</Empty>;
+// What an empty queue shows, pointing at the reviews that already finished.
+function IdleQueue() {
+  return (
+    <div className="flex flex-col items-center gap-1 px-4 py-10 text-center">
+      <p className="font-medium">No review is running</p>
+      <p className="max-w-md text-muted-foreground">A review starts when someone adds the project's FRED bot as reviewer on a merge request.</p>
+      <Link to="/reviews" className="mt-2 text-link underline underline-offset-2">Show finished reviews</Link>
+    </div>
+  );
+}
+
+// Every job in flight in one table, the ones that need attention first, then queued, running, publishing. Each row
+// shows its place on the stage track, whose step names stand once in the column header, and what it does now, in its own
+// column from lg and under the track below that; a
+// job that needs attention turns its step amber. On phones a
+// row is a PhoneRow that leads with what the job does, the track and the detail in its slot; every row opens what
+// happens next when it needs attention, its pipeline, worker, and head, and its cost so far.
+function InFlightTable({ rows, now, gitlabUrl, openJob }: { rows: Row[]; now: number; gitlabUrl: string | null; openJob: string | undefined }) {
+  const rowToggle = useOneOpenRow<string>(openJob ?? null);
   return (
     <Table>
-      <TableHeader><TableRow><TableHead>Waiting</TableHead><TableHead>Bot</TableHead><TableHead>MR</TableHead><TableHead>SHA</TableHead><TableHead>Owner</TableHead></TableRow></TableHeader>
+      <TableHeader className="max-sm:hidden">
+        <TableRow>
+          <TableHead>Merge request</TableHead><TableHead className="lg:w-[21.5rem]"><span className="sr-only">Stage: </span><StageLabels /></TableHead><TableHead className="max-lg:hidden">Activity</TableHead>
+          <TableHead className="text-right">Elapsed</TableHead><TableHead />
+        </TableRow>
+      </TableHeader>
       <TableBody>
-        {rows.map((row) => (
-          <TableRow key={row.jobId}>
-            <TableCell className="tabular-nums">{duration(now - row.createdAt)}</TableCell>
-            <TableCell><ProviderMark provider={row.provider} /></TableCell>
-            <TableCell><MrLink project={row.project} mrIid={row.mrIid} gitlabUrl={gitlabUrl} /></TableCell>
-            <TableCell className="font-mono text-xs">{shortSha(row.headSha)}</TableCell>
-            <TableCell><OwnerName developer={row.developer} /></TableCell>
-          </TableRow>
-        ))}
+        {rows.map((row) => {
+          const alert = queueWarning(row, now);
+          const subject = (
+            <MrCell project={row.project} mrIid={row.mrIid} gitlabUrl={gitlabUrl} provider={row.provider}>
+              <OwnerName developer={row.developer} />{row.previousReviewedSha ? `, re-review of ${shortSha(row.previousReviewedSha)}` : null}
+            </MrCell>
+          );
+          return (
+            <ExpandableRow key={row.jobId} {...rowToggle(row.jobId)} label={`Job details for ${mrLabel(row.project, row.mrIid)}`} detail={<JobFacts row={row} alert={alert} projectUrl={gitlabUrl && row.project ? `${gitlabUrl}/${row.project.path}` : null} />}>
+              <TableCell className="whitespace-normal max-sm:w-full">
+                <div className="max-sm:hidden">{subject}</div>
+                <PhoneRow lead={alert ? <AlertWord state={alert.state} /> : <span className="font-medium">{nowParts(row, now).lead}</span>} time={<>{queueElapsed(row, now)} elapsed</>} subject={subject}>
+                  <StageTrack current={queueStep(row)} warn={alert !== null} />
+                  {nowParts(row, now).detail ? <div className="mt-1.5 text-foreground">{nowParts(row, now).detail}</div> : null}
+                </PhoneRow>
+              </TableCell>
+              <TableCell className="whitespace-normal max-sm:hidden">
+                <StageTrack current={queueStep(row)} warn={alert !== null} labels={false} />
+                <div className="mt-2 lg:hidden"><Sentence lead={alert ? <AlertWord state={alert.state} /> : nowParts(row, now).lead} detail={nowParts(row, now).detail} /></div>
+              </TableCell>
+              <TableCell className="whitespace-normal max-lg:hidden"><Sentence lead={alert ? <AlertWord state={alert.state} /> : nowParts(row, now).lead} detail={nowParts(row, now).detail} /></TableCell>
+              <TableCell className="text-right tabular-nums max-sm:hidden">{queueElapsed(row, now)}</TableCell>
+            </ExpandableRow>
+          );
+        })}
       </TableBody>
     </Table>
   );
 }
 
-function RunningTable({ rows, now, gitlabUrl }: StageProps) {
-  if (rows.length === 0) return <Empty>Nothing running.</Empty>;
+// The amber state word of a job that needs attention, with its warning mark.
+function AlertWord({ state }: { state: string }) {
+  return <span className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap text-warning"><TriangleAlertIcon className="size-3.5 shrink-0" aria-hidden />{state}</span>;
+}
+
+// What the job does now, in one shape: what it is doing, then its detail. "Detecting" and the model with its effort,
+// then when the model was last active, "Publishing" and "1 of 2 GitLab updates confirmed"; for a job that needs
+// attention the detail is the evidence, "No progress for 26m while checking out", and the caller leads with the state
+// word.
+function nowParts(row: Row, now: number): { lead: string; detail: ReactNode } {
+  const alert = queueWarning(row, now);
+  if (row.retryAt != null) return { lead: "Rate limited", detail: `retry after ${time(row.retryAt)}` };
+  const step = queueStep(row);
+  const lead = row.status === "queued" ? "Waiting for a worker" : row.status === "publishing" ? (row.publication.total === null ? "Saving the result" : "Publishing")
+    : step === "detect" ? "Detecting" : step === "validate" ? "Validating" : setupSentence(row.phase);
+  if (alert) return { lead, detail: sentenceStart(alert.evidence) };
+  if (row.status === "publishing") return { lead, detail: row.publication.total === null ? null : <GitLabWrites row={row} /> };
+  const selection = step === "detect" || step === "validate" ? row.stageModels?.[step] : undefined;
+  // The comma belongs to the effort before it, so a wrap never starts a line with it; phones set the activity on a line
+  // of its own, as a sentence.
+  const active = row.lastActivityAt === null ? null : <span className="whitespace-nowrap text-muted-foreground max-sm:text-xs max-sm:first-letter:uppercase sm:ml-1">last model activity {duration(now - row.lastActivityAt)} ago</span>;
+  return { lead, detail: selection ? (
+    <span className="inline-flex flex-wrap items-center gap-y-0.5 max-sm:flex-col max-sm:items-start">
+      <span className="inline-flex items-center"><SelectionMark selection={selection} />{active ? <span className="text-muted-foreground max-sm:hidden">,</span> : null}</span>{active}
+    </span>
+  ) : null };
+}
+
+// One Queue sentence: what the job is doing, then its detail. The two wrap as units and sit centered on one line: a
+// model's mark starts with an icon, which has no text baseline to align to.
+function Sentence({ lead, detail }: { lead: ReactNode; detail?: ReactNode }) {
+  return <span className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5"><span className="inline-flex items-center font-medium">{lead}</span>{detail ? <span className="inline-flex">{detail}</span> : null}</span>;
+}
+
+// What an admin chasing a job needs beyond its row: for a job that needs attention, what happens next and where to look;
+// then the pipeline's stages the row does not already name, the worker, the head commit, and the cost once there is one.
+function JobFacts({ row, alert, projectUrl }: { row: Row; alert: ReturnType<typeof queueWarning>; projectUrl: string | null }) {
+  const worker = row.workerId ?? "the worker";
+  // The row names the model of the stage it is in, unless it reports trouble; then the fact adds only the other stage.
+  const step = queueStep(row);
+  const pipeline: FactEntry = !row.stageModels ? ["Review pipeline", null]
+    : alert || (step !== "detect" && step !== "validate") ? ["Review pipeline", <PipelineMark stageModels={row.stageModels} />, "wide"]
+    : step === "detect" ? ["Next stage", <PipelineMark stageModels={row.stageModels} stages={["validate"]} />, "wide"]
+    : ["Earlier stage", <PipelineMark stageModels={row.stageModels} stages={["detect"]} />, "wide"];
   return (
-    <Table>
-      <TableHeader><TableRow><TableHead>Running</TableHead><TableHead>Bot</TableHead><TableHead>MR</TableHead><TableHead>Phase</TableHead><TableHead>Last activity</TableHead><TableHead>Model</TableHead><TableHead>Owner</TableHead><TableHead>Worker</TableHead><TableHead className="text-right">Spent</TableHead><TableHead /></TableRow></TableHeader>
-      <TableBody>
-        {rows.map((row) => (
-          <TableRow key={row.jobId}>
-            <TableCell className="tabular-nums">{duration(now - (row.claimedAt ?? row.createdAt))}</TableCell>
-            <TableCell><ProviderMark provider={row.provider} /></TableCell>
-            <TableCell><MrLink project={row.project} mrIid={row.mrIid} gitlabUrl={gitlabUrl} />{row.previousReviewedSha ? <span className="ml-2 text-xs text-faint">re-review of {shortSha(row.previousReviewedSha)}</span> : null}</TableCell>
-            <TableCell>{row.phase ?? <span className="text-faint">claimed</span>}</TableCell>
-            <TableCell className="tabular-nums">{row.lastActivityAt === null ? "·" : `${duration(now - row.lastActivityAt)} ago`}</TableCell>
-            <TableCell className="text-faint">{row.model ?? "·"}</TableCell>
-            <TableCell><OwnerName developer={row.developer} /></TableCell>
-            <TableCell><Worker row={row} /></TableCell>
-            <TableCell className="text-right tabular-nums">{usd(row.costUsd)}</TableCell>
-            <TableCell className="text-xs"><LeaseWarning row={row} now={now} /></TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
+    <div className="flex flex-col gap-3">
+      {alert?.state === "Stalled" ? (
+        <p className="max-w-[65ch]">
+          {sentenceStart(worker)} holds this job, and it keeps running. A model stage stops after 45 minutes; if the worker is gone, the job fails as stale once its lease runs out.
+          Either way FRED comments on the merge request. Check {worker}'s logs to see what it waits for.
+        </p>
+      ) : alert ? <p className="max-w-[65ch]">The lease of {worker} ran out. The next sweep {row.status === "publishing" ? "hands the publication to another worker" : "fails the job as stale and comments on the merge request"}.</p> : null}
+      <Facts entries={[
+        pipeline,
+        ["Worker", workerText(row.workerId, row.leaseGeneration)],
+        ["Commit", <CommitMark sha={row.headSha} projectUrl={projectUrl} />],
+        ["Cost so far", row.costUsd > 0 ? usd(row.costUsd) : null],
+      ]} />
+    </div>
   );
 }
 
-// Acknowledged publication effects as "3 of 5" beside a bar of fixed width, or "·" before the result is saved.
-function Effects({ publication }: { publication: Row["publication"] }) {
-  const { total, acknowledged } = publication;
-  if (total === null) return <span className="text-faint">·</span>;
-  const label = `${acknowledged} of ${total}`;
+// "1 of 2 GitLab updates confirmed", with the findings being posted and a mark when another worker took the job over.
+function GitLabWrites({ row }: { row: Row }) {
+  const { total, acknowledged } = row.publication;
   return (
-    <Progress value={total === 0 ? 100 : Math.round((acknowledged / total) * 100)} getAriaValueText={() => label} className="w-32 flex-nowrap items-center gap-2">
-      <ProgressLabel className="shrink-0 font-normal tabular-nums">{label}</ProgressLabel>
-    </Progress>
-  );
-}
-
-function PublishingTable({ rows, now, gitlabUrl }: StageProps) {
-  if (rows.length === 0) return <Empty>Nothing publishing.</Empty>;
-  return (
-    <Table>
-      <TableHeader><TableRow><TableHead>Publishing</TableHead><TableHead>Bot</TableHead><TableHead>MR</TableHead><TableHead>Effects</TableHead><TableHead>Findings</TableHead><TableHead>Owner</TableHead><TableHead>Worker</TableHead><TableHead className="text-right">Spent</TableHead><TableHead /></TableRow></TableHeader>
-      <TableBody>
-        {rows.map((row) => (
-          <TableRow key={row.jobId}>
-            <TableCell className="tabular-nums">{duration(now - (row.claimedAt ?? row.createdAt))}</TableCell>
-            <TableCell><ProviderMark provider={row.provider} /></TableCell>
-            <TableCell><MrLink project={row.project} mrIid={row.mrIid} gitlabUrl={gitlabUrl} /></TableCell>
-            <TableCell><Effects publication={row.publication} /></TableCell>
-            <TableCell>{row.findings ? findingsText(row.findings) || "none" : "·"}</TableCell>
-            <TableCell><OwnerName developer={row.developer} /></TableCell>
-            <TableCell><Worker row={row} /></TableCell>
-            <TableCell className="text-right tabular-nums">{usd(row.costUsd)}</TableCell>
-            <TableCell className="text-xs">
-              <span className="inline-flex items-center gap-3">
-                {row.leaseGeneration > 1 ? <Status tone="warn">recovered, lease gen {row.leaseGeneration}</Status> : null}
-                <LeaseWarning row={row} now={now} />
-              </span>
-            </TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
+    <span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+      <span className="tabular-nums">{acknowledged} of {total} GitLab updates confirmed</span>
+      {row.findings ? <SeveritySplit counts={row.findings} className="text-muted-foreground" /> : null}
+      {row.leaseGeneration > 1 ? <Status tone="warn">Recovered</Status> : null}
+    </span>
   );
 }

@@ -3,11 +3,11 @@ import { parseArgs } from "node:util";
 import { Effect } from "effect";
 import { DevelopmentError, developmentEndpoint, readBounded, verificationRequest } from "./schema";
 
-const usage = "Use inspect or verify [--live openrouter] [--model vendor/model] [--effort effort] [--scenario success|provider-failure|large-diff]";
+const usage = "Use inspect or verify [--live openrouter|gitlab] [--model vendor/model] [--effort effort] [--scenario success|provider-failure|large-diff]";
 
-const readKeys = Effect.tryPromise({
+const readLiveInput = Effect.tryPromise({
   try: () => readBounded(process.stdin, 16384).then((body): unknown => JSON.parse(body)),
-  catch: () => new DevelopmentError({ message: "Provide the OpenRouter token as JSON on stdin" }),
+  catch: () => new DevelopmentError({ message: "Provide the OpenRouter token or the requested merge request as JSON on stdin" }),
 });
 
 const call = (action: "inspect" | "verify", body: unknown) => Effect.tryPromise({
@@ -37,9 +37,9 @@ const command = Effect.gen(function* () {
   let body: unknown = {};
   if (action === "verify") {
     const live = parsed.values.live;
-    const keys = live ? yield* readKeys : undefined;
-    const request = verificationRequest.safeParse({ ...parsed.values, ...(keys ? { keys } : {}) });
-    if (!request.success) return yield* Effect.fail(new DevelopmentError({ message: "Invalid verification options or missing OpenRouter token" }));
+    const input = live ? yield* readLiveInput : undefined;
+    const request = verificationRequest.safeParse({ ...parsed.values, ...(input === undefined ? {} : live === "gitlab" ? { mergeRequest: input } : { keys: input }) });
+    if (!request.success) return yield* Effect.fail(new DevelopmentError({ message: "Invalid verification options, missing OpenRouter token, or missing merge request" }));
     body = request.data;
   }
   const response = yield* call(action, body);

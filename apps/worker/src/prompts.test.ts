@@ -1,7 +1,8 @@
-import type { Candidate } from "@fred/contracts";
+import { severity, type Candidate } from "@fred/contracts";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import { makeDiffCatalog } from "./diffCatalog";
+import { makeFindingCatalog } from "./findingCatalog";
 import type { Id } from "../../controller/convex/_generated/dataModel";
 import type { PreviousFinding } from "./controller";
 import { detectionPrompt, maximumPromptBytes, promptDiscussions, validationPrompt } from "./prompts";
@@ -9,7 +10,7 @@ import { fixtureContext } from "./fixtures";
 import { fixtureJob } from "./testLayers";
 
 const skills = [{ name: "security", description: "Review access checks", path: ".agents/skills/security/SKILL.md" }];
-const input = { context: fixtureContext, botUserIds: [3], instructions: { review: "Check correctness", conventions: "Use TypeScript" }, skills, previous: [], diffCatalog: makeDiffCatalog(fixtureContext) };
+const input = { context: fixtureContext, botUserIds: [3], instructions: { review: "Check correctness", conventions: "Use TypeScript" }, skills, findingCatalog: makeFindingCatalog([]), diffCatalog: makeDiffCatalog(fixtureContext) };
 const candidate = { file: "src/counter.ts", line: 2, severity: "should_fix", title: "Preserve zero", body: "Zero is a valid input." } satisfies Candidate;
 
 describe("review prompt scope", () => {
@@ -18,11 +19,16 @@ describe("review prompt scope", () => {
     const patch = fixtureContext.fullDiff[0]!.diff;
     expect(text.split(patch)).toHaveLength(2);
     expect(text).toContain(`d1 (scope and full):\ndiff --git a/src/counter.ts b/src/counter.ts\n${patch}`);
-    expect(text).toContain(`Available repository skills:\n${JSON.stringify({ skills })}`);
-    expect(text).toContain(input.instructions.review);
+    expect(text).toContain(`REPOSITORY SKILLS:\n${JSON.stringify(skills)}`);
+    expect(text).toContain(`${input.instructions.review}\n\nFRED REVIEW RULES (`);
     expect(text).toContain(input.instructions.conventions);
-    if (stage === "validate") expect(text).toContain(`CANDIDATES:\n${JSON.stringify([{ index: 0, ...candidate }])}`);
-    else expect(text).toContain("STAGE 1: Detect candidate findings.");
+    if (stage === "validate") expect(text).toContain(`CANDIDATES (stage 1 output):\n${JSON.stringify([{ index: 0, ...candidate }])}`);
+    else expect(text).toContain("STAGE 1: DETECT.");
+  });
+
+  it("defines the severity levels for detection even when the project supplies its own review rules", async () => {
+    const { text } = await Effect.runPromise(detectionPrompt(input));
+    for (const level of severity.options) expect(text).toContain(`- ${level}: `);
   });
 
   it("keeps earlier and reverted changes in their original ranges", async () => {
@@ -33,7 +39,6 @@ describe("review prompt scope", () => {
     const { text } = await Effect.runPromise(detectionPrompt({ ...input, context, diffCatalog }));
     expect(diffCatalog.entries.find((entry) => entry.newPath === "earlier.ts")?.scope).toBeNull();
     expect(diffCatalog.entries.find((entry) => entry.newPath === "reverted.ts")?.full).toBeNull();
-    expect(text).toContain("only its changed scope lines qualify");
     expect(text).toContain("d2 (full):");
     expect(text).toContain("d3 (scope):");
   });
@@ -61,8 +66,8 @@ describe("review prompt scope", () => {
     const kept = promptDiscussions(discussions, [3], [finding]);
     expect(kept.map((thread) => thread.id)).toEqual(["open-thread", "resolved-open-finding", "summary-10", "summary-14", "human-comment"]);
     expect(kept[0]?.notes.map((entry) => entry.id)).toEqual([2, 4]);
-    const { text } = await Effect.runPromise(detectionPrompt({ ...input, context, previous: [finding], diffCatalog: makeDiffCatalog(context) }));
-    expect(text).toContain(`EXISTING DISCUSSIONS (all authors; system notes, resolved threads outside this bot's open findings, FRED status notes, and this bot's own summaries are omitted):\n${JSON.stringify(kept)}`);
+    const { text } = await Effect.runPromise(detectionPrompt({ ...input, context, findingCatalog: makeFindingCatalog([finding]), diffCatalog: makeDiffCatalog(context) }));
+    expect(text).toContain(`DISCUSSIONS (unresolved threads, comments, other bots' review summaries, and the threads of this bot's open findings):\n${JSON.stringify(kept)}`);
     expect(text).not.toContain("resolved-fixed");
   });
 

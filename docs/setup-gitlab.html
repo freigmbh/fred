@@ -65,6 +65,17 @@ a { color: #fff; }
 <p>For an existing FRED webhook, enable <strong>Comments</strong> on that webhook and save it. Do not create a second webhook. Verify command delivery with <a href="run-locally.html#verify-finding-commands">a dedicated fixture MR</a>.</p>
 <p>A project needs both the connected token and the webhook. Until the project is connected, its webhook deliveries return <code>{"ignored":true,"reason":"project not connected to FRED"}</code>.</p>
 
+<h2 id="sign-in">Let people sign in with their GitLab account</h2>
+<p>Optional, once per FRED deployment. Without it, only <code>ADMIN_SECRET</code> opens the admin UI. <a href="reference.html#sign-in">The reference</a> describes sessions and the admin role.</p>
+<ol>
+<li>As GitLab administrator, open <strong>Admin area &gt; Applications</strong> and add a new application named <code>FRED</code>.</li>
+<li>Set the redirect URI to the address people open the admin UI at, ending in a slash, such as <code>https://fred.example.com/</code>.</li>
+<li>Keep <strong>Confidential</strong> ticked and select only the <code>read_user</code> scope. Tick <strong>Trusted</strong> to skip GitLab's consent screen.</li>
+<li>Save, then copy the application ID and the secret. GitLab shows the secret only once.</li>
+<li>Set them on the controller as <code>GITLAB_OAUTH_CLIENT_ID</code> and <code>GITLAB_OAUTH_CLIENT_SECRET</code>: in <code>docker/.env</code> followed by <code>docker compose up -d --wait</code> on the Docker stack, otherwise through the setup wizard or <code>convex env set</code>.</li>
+<li>Open the admin UI with <code>ADMIN_SECRET</code>. The login now offers <strong>Sign in with GitLab</strong>. Ask each future admin to sign in once, then open <strong>Access</strong>, choose them, and click <strong>Make admin</strong>.</li>
+</ol>
+<p>Users sign in on GitLab's own page, with LDAP or a standard account. A signed-in user who is no admin sees no pages. To remove an admin, click <strong>Remove</strong> on the Access page; it applies at once. A sign-in lasts eight hours.</p>
 <h2>Request a review</h2>
 <p>Add <strong>0 FRED</strong> as reviewer on a merge request. FRED reviews again on every push while it stays assigned. On GitLab versions that emit a re-request webhook, re-request the review to review the same commit again. After a failure, remove and re-add <strong>0 FRED</strong>.</p>
 <p>FRED reviews an MR from a fork only when the project token can read the source project. A project access token belongs to its own project, so MRs from forks in other projects are generally not reviewable.</p>
@@ -94,7 +105,9 @@ a { color: #fff; }
 </ol>
 
 <h2>Optional: add review instructions to a repo</h2>
-<p>To steer both review stages, add <code>REVIEW.md</code> at the repo root. Write the project review rules and name any repo skills to follow. The reviewer can discover every repo <code>SKILL.md</code> and read its reference files. It also reads root <code>AGENTS.md</code>, otherwise <code>CLAUDE.md</code>, for general conventions. Missing review rules produce a feature tip; a missing requested skill produces a hint and review continues. These files cannot enable shell execution or expand sandbox permissions.</p>
+<p>Add <code>REVIEW.md</code> for review rules and <code>AGENTS.md</code> for coding conventions. Put shared instructions at the root and folder-specific ones beside the code. If your conventions live in <code>CLAUDE.md</code>, move them to <code>AGENTS.md</code>.</p>
+<p>For a change to <code>backend/auth/login.ts</code>, both stages use files at the root, in <code>backend/</code> and in <code>backend/auth/</code>. Review rules win over conventions. Within either kind, the nearest file wins on conflicts. A review file can set the <a href="reference.html#findings">severity</a> of a specific problem and name a repo skill. Name the skill in the applicable instructions to activate it. The skill follows the same folder scope.</p>
+<p>Merge the instructions into the target branch before relying on them. FRED reads instructions and skill references from the target branch tip when it starts analysis. To apply changed criteria to an already reviewed commit, remove and re-add <strong>0 FRED</strong>. Expand <strong>Applicable instructions</strong> in the review summary to see the commit and files. See <a href="reference.html#instructions">review instructions</a> for limits and missing files.</p>
 </main>
 </body>
 </html>

@@ -5,7 +5,8 @@ import { causeChain, classifyFailure } from "../diagnostics/failure";
 import { ProviderError } from "../errors";
 
 const wireRequest = z.object({ messages: z.array(z.unknown()) });
-const errorEnvelope = z.object({ metadata: z.unknown().optional(), error: z.unknown().optional(), cause: z.unknown().optional() });
+const errorEnvelope = z.object({ code: z.unknown().optional(), metadata: z.unknown().optional(), error: z.unknown().optional(), cause: z.unknown().optional() });
+const rateLimitCode = z.object({ code: z.literal([429, "429"]) });
 const errorMetadata = z.object({
   error_type: z.unknown().optional(), errorType: z.unknown().optional(),
   provider_code: z.unknown().optional(), providerCode: z.unknown().optional(),
@@ -50,9 +51,8 @@ function structuredFailure(cause: unknown): DiagnosticFailure | undefined {
     for (const current of causeChain(cause)) {
       const envelope = errorEnvelope.safeParse(current);
       if (!envelope.success) return undefined;
-      const metadata = errorMetadata.safeParse(envelope.data.metadata);
-      if (!metadata.success) continue;
-      for (const code of [metadata.data.error_type, metadata.data.errorType, metadata.data.provider_code, metadata.data.providerCode]) {
+      const metadata = errorMetadata.safeParse(envelope.data.metadata).data;
+      for (const code of [metadata?.error_type, metadata?.errorType, metadata?.provider_code, metadata?.providerCode, envelope.data.code]) {
         const failure = typeof code === "string" ? metadataFailures.get(code) : undefined;
         if (failure) return failure;
       }
@@ -62,7 +62,13 @@ function structuredFailure(cause: unknown): DiagnosticFailure | undefined {
 }
 
 // HTTP statuses that signal a brief upstream condition, not a problem with the request.
-const transientStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const transientStatuses = new Set([408, 500, 502, 503, 504]);
+
+function retryAfterTime(value?: string | null) {
+  if (!value) return undefined;
+  const at = /^\d+$/.test(value) ? Date.now() + Number(value) * 1000 : /GMT$/i.test(value) ? Date.parse(value) : NaN;
+  return Number.isSafeInteger(at) && at > Date.now() && at <= 8.64e15 ? at : undefined;
+}
 
 // Upstream overloads, rate limits, and server errors usually clear within seconds, so these requests are worth sending again.
 const transient = (failure: DiagnosticFailure) => failure.category === "rate_limit" || failure.provider?.code === "serverOverloaded"
@@ -70,10 +76,14 @@ const transient = (failure: DiagnosticFailure) => failure.category === "rate_lim
 
 // Classifies one failed OpenRouter request, redacting `secrets` from its detail. `status` is the HTTP status of a
 // response whose body named no error; `retryable` marks the requests the model loop sends again.
-export function requestFailure(secrets: readonly string[], cause: unknown, status?: number, request?: DiagnosticRequest) {
+export function requestFailure(secrets: readonly string[], cause: unknown, status?: number, request?: DiagnosticRequest, retryAfter?: string | null) {
   const classified = classifyFailure(cause, secrets, status);
-  const details = structuredFailure(cause) ?? (classified.httpStatus === 413 ? payloadTooLarge : classified);
+  const httpStatus = status ?? classified.httpStatus;
+  const limited = httpStatus === 429 || (httpStatus === 200 && rateLimitCode.safeParse(cause).success);
+  const details = structuredFailure(cause) ?? (limited ? { category: "rate_limit" } : classified.httpStatus === 413 ? payloadTooLarge : classified);
+  const retryAfterAt = details.category === "rate_limit" ? retryAfterTime(retryAfter) : undefined;
   const diagnostic = {
+    ...(retryAfterAt === undefined ? {} : { retryAfterAt }),
     ...details,
     category: details.category === "unexpected" ? "provider" : details.category,
     ...(classified.httpStatus === undefined ? {} : { httpStatus: classified.httpStatus }),

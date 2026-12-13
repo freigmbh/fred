@@ -3,7 +3,7 @@ import type { DiagnosticFailure } from "@fred/contracts";
 
 export class ControllerError extends Data.TaggedError("ControllerError")<{ message: string; cause?: unknown; diagnostic?: DiagnosticFailure }> {}
 export class GitLabError extends Data.TaggedError("GitLabError")<{ message: string; status?: number; retryable?: boolean; body?: string; cause?: unknown; diagnostic?: DiagnosticFailure }> {}
-export class CloneError extends Data.TaggedError("CloneError")<{ message: string; stderr?: string; cause?: unknown }> {}
+export class CloneError extends Data.TaggedError("CloneError")<{ message: string; stderr?: string; cause?: unknown; diagnostic?: DiagnosticFailure }> {}
 export class ProviderError extends Data.TaggedError("ProviderError")<{ message: string; retryable?: boolean; output?: string; cause?: unknown; diagnostic?: DiagnosticFailure }> {}
 export class ParseError extends Data.TaggedError("ParseError")<{ message: string; cause?: unknown; diagnostic?: DiagnosticFailure }> {}
 export class SandboxError extends Data.TaggedError("SandboxError")<{ message: string; cause?: unknown }> {}

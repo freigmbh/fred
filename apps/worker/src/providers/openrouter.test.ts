@@ -13,6 +13,7 @@ import { classifyFailure } from "../diagnostics/failure";
 import { Diagnostics, type DiagnosticInput } from "../diagnostics/recorder";
 import { runOpenRouterStage } from "./openrouter";
 import { makeDiffCatalog } from "../diffCatalog";
+import { makeFindingCatalog } from "../findingCatalog";
 import { chatCompletion, toolCall as call } from "../fixtures";
 import { validationToolSchema } from "../result";
 import { openWorkspace } from "../sandbox/workspace";
@@ -27,7 +28,10 @@ async function checkout() {
   await writeFile(join(path, "source.ts"), "export const original = true;\n");
   return path;
 }
-const workspace = async (path?: string) => Effect.runPromise(openWorkspace(path ?? await checkout()));
+const workspace = async (path?: string) => {
+  const root = path ?? await checkout();
+  return Effect.runPromise(openWorkspace(root, root, emptyDiffs.entries));
+};
 
 const usage = { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.025 };
 const completion = (calls = [call("submit_review", { candidates: [] })], finish = "tool_calls") => chatCompletion({ calls, finish, usage });
@@ -50,7 +54,7 @@ async function run(responses: Response[], overrides: Partial<StageInput<z.infer<
     return response;
   } });
   const input = {
-    stage: "detect" as const, workspace: await workspace(path), diffCatalog: emptyDiffs, secrets: [],
+    stage: "detect" as const, workspace: await workspace(path), diffCatalog: emptyDiffs, findingCatalog: makeFindingCatalog([]), secrets: [],
     prompt: "Synthetic review only", model: "synthetic/review-model", effort: "high" as const, schema: stage1Output, toolSchema: stage1Output,
     onUsage: (sample: UsageSnapshot) => Effect.sync(() => { observations.push(sample); }), ...overrides,
   };
@@ -113,7 +117,7 @@ describe("OpenRouter SDK review runtime", () => {
       { inputTokens: 230, cachedInputTokens: 40, cacheCreationInputTokens: 10, outputTokens: 30, costUsd: 0.035, model: "synthetic/review-model", final: true },
     ]);
     expect(runResult.requests).toHaveLength(2);
-    expect(runResult.requests[0]).toMatchObject({ url: "https://openrouter.ai/api/v1/chat/completions", redirect: "error", body: {
+    expect(runResult.requests[0]).toMatchObject({ url: "https://eu.openrouter.ai/api/v1/chat/completions", redirect: "error", body: {
       model: "synthetic/review-model", reasoning: { effort: "high" }, provider: { require_parameters: true },
       tools: expect.arrayContaining([expect.objectContaining({ function: expect.objectContaining({ name: "submit_review" }) })]),
     } });
@@ -135,7 +139,7 @@ describe("OpenRouter SDK review runtime", () => {
     expect(detection.result).toMatchObject({ _tag: "Success", value: { output: { candidates } } });
     const output = { verdicts: [{ index: 0, verdict: "accepted" }, { index: 1, verdict: "rejected", reason: "Checked" }, { index: 2, verdict: "duplicate", reason: "Existing" }], findingDecisions: [] };
     const result = await Effect.runPromise(runOpenRouterStage({
-      stage: "validate", workspace: await workspace(), diffCatalog: emptyDiffs, model: "anthropic/claude-fable-5.1", effort: "default", prompt: "Synthetic",
+      stage: "validate", workspace: await workspace(), diffCatalog: emptyDiffs, findingCatalog: makeFindingCatalog([]), model: "anthropic/claude-fable-5.1", effort: "default", prompt: "Synthetic",
       schema: stage2Output, toolSchema: validationToolSchema, secrets: [], onUsage: () => Effect.void,
     }, "synthetic-api-token", new HTTPClient({ fetcher: async (source, init) => {
       const request: unknown = await new Request(source, init).json();
@@ -175,6 +179,15 @@ describe("OpenRouter SDK review runtime", () => {
       { role: "tool", tool_call_id: "first-submission", content: expect.stringMatching(/submit_review was rejected[\s\S]*severity[\s\S]*call submit_review again/) },
     ]) });
     expect(result.events).toContainEqual({ kind: "submission_rejected", phase: "detect", failure: { category: "output", provider: { source: "openrouter", code: "schema_mismatch", validationIssues: [{ code: "invalid_value", path: ["candidates", 0, "severity"] }] } } });
+  });
+
+  it("tells the model that a field arrived as text when its provider could not decode it", async () => {
+    const undecoded = call("submit_review", { candidates: "[{\"body\":\"`key = \\`orders\\``\"}]" }, "first-submission");
+    const result = await run([Response.json(completion([undecoded])), Response.json(completion())]);
+    expect(result.result).toMatchObject({ _tag: "Success", value: { output: { candidates: [] } } });
+    expect(result.requests[1]?.body).toMatchObject({ messages: expect.arrayContaining([
+      { role: "tool", tool_call_id: "first-submission", content: expect.stringContaining("arrived as text because the JSON written for it could not be decoded") },
+    ]) });
   });
 
   it("bounds validation diagnostics to issue kinds and known contract paths, excluding model content and arbitrary keys", async () => {
@@ -237,8 +250,22 @@ describe("OpenRouter SDK review runtime", () => {
     const result = await run([Response.json(textStop("Still reviewing.")), Response.json(textStop(said))]);
     expect(result.requests).toHaveLength(2);
     const classified = classifyFailure(failure(result.result), []);
-    expect(classified).toEqual({ category: "provider", detail: expect.stringContaining(`output content ${JSON.stringify(said)}`) });
+    expect(classified).toEqual({ category: "provider", detail: expect.stringContaining(`output generation synthetic-completion; content ${JSON.stringify(said)}`) });
     expect(classified.detail).toContain("ended without a complete review tool call (finish reason stop, 0 tool calls, served model synthetic/review-model)");
+  });
+
+  it("keeps what OpenRouter reported when a completion ends with an upstream error", async () => {
+    const secret = 'quoted"secret\\value';
+    const error = { code: 502, message: `Upstream disconnected for ${secret}`, metadata: { provider_name: "OpenAI" } };
+    const ended = textStop("", "error");
+    let transcript: StageTranscript | undefined;
+    const result = await run([Response.json({
+      ...ended, id: "gen-1", provider: "OpenAI", choices: [{ ...ended.choices[0], native_finish_reason: "server_error", error }],
+    })], { secrets: [secret], onTranscript: (live) => { transcript = live; } });
+    expect(classifyFailure(failure(result.result), [secret]).detail).toContain(
+      `(finish reason error, 0 tool calls, served model synthetic/review-model); output generation gen-1; provider OpenAI; native finish reason server_error; error ${JSON.stringify({ ...error, message: "Upstream disconnected for [redacted]" })}`,
+    );
+    expect(transcript?.turns.at(-1)).toMatchObject({ finishReason: "error", nativeFinishReason: "server_error", error });
   });
 
   it("fails a truncated text response without asking for the submission", async () => {
@@ -266,6 +293,22 @@ describe("OpenRouter SDK review runtime", () => {
     expect(result.requests).toHaveLength(3);
     expect(result.requests[2]?.body).toEqual(result.requests[0]?.body);
     expect(result.observations.at(-1)).toMatchObject({ costUsd: expect.closeTo(0.075), inputTokens: 300, final: true });
+  });
+
+  it("recovers a rate-limited turn beyond the short server retry window", async () => {
+    const error = { code: 429, message: "Quota exceeded for requests per minute" };
+    const limited = () => Response.json({ error }, { status: 429 });
+    const result = await run([limited(), limited(), limited(), Response.json({ error }),
+      Response.json({ choices: [{ finish_reason: "error", error }] }), Response.json(completion())]);
+    expect(result.result._tag).toBe("Success");
+  });
+
+  it("hands a long Retry-After to the queue without another request", async () => {
+    const response = new Response(null, { status: 429, headers: { "Retry-After": "900" } });
+    const earliest = Date.now() + 900_000;
+    const result = await run([response, Response.json(completion())]);
+    expect(result.requests).toHaveLength(1);
+    expect(classifyFailure(failure(result.result), []).retryAfterAt).toBeGreaterThanOrEqual(earliest);
   });
 
   it("fails the stage after three retries of a transient failure", async () => {
@@ -325,7 +368,7 @@ describe("OpenRouter SDK review runtime", () => {
       Effect.runSync(Deferred.succeed(started, undefined));
     });
     const fiber = Effect.runFork(runOpenRouterStage({
-      stage: "detect", workspace: await workspace(), diffCatalog: emptyDiffs, model: "synthetic/review-model", effort: "none", prompt: "Synthetic",
+      stage: "detect", workspace: await workspace(), diffCatalog: emptyDiffs, findingCatalog: makeFindingCatalog([]), model: "synthetic/review-model", effort: "none", prompt: "Synthetic",
       schema: stage1Output, toolSchema: stage1Output, secrets: [], onUsage: () => Effect.void,
     }, "synthetic-api-token", new HTTPClient({ fetcher })));
     await Effect.runPromise(Deferred.await(started));

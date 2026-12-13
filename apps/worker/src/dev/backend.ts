@@ -2,13 +2,13 @@ import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference, type FunctionReturnType } from "convex/server";
 import { Effect } from "effect";
 import type { Doc, Id } from "../../../controller/convex/_generated/dataModel";
-import { DevelopmentError, type VerificationRequest } from "./schema";
+import { DevelopmentError, type CapturedRequest } from "./schema";
 
 const state = makeFunctionReference<"query", Record<string, never>, {
   jobs: Doc<"reviewJobs">[]; findings: Doc<"findings">[]; usage: Doc<"usageEvents">[];
   notes: Doc<"mrNotes">[]; diagnostics: Doc<"diagnosticEvents">[]; snapshots: Doc<"diagnosticSnapshots">[];
 }>("dev:state");
-type ModelOverrides = Pick<VerificationRequest, "model" | "effort">;
+type ModelOverrides = Pick<CapturedRequest, "model" | "effort">;
 const enqueue = makeFunctionReference<"mutation", { runId: string } & ModelOverrides, Id<"reviewJobs">>("dev:enqueue");
 
 export type DevelopmentState = FunctionReturnType<typeof state>;

@@ -46,9 +46,10 @@ export function mergeSnapshot(previous: StoredDiagnosticSnapshot | undefined, ne
 
 // The worker snapshot merged with the lifecycle outcome on the job, by lease generation. Undefined before the first record.
 export async function jobSnapshot(ctx: QueryCtx, job: Doc<"reviewJobs">) {
+  const lifecycleSnapshot = readSnapshot(job.diagnosticJson);
+  if (job.retryCount && job.claimedAt === undefined) return lifecycleSnapshot;
   const row = await ctx.db.query("diagnosticSnapshots").withIndex("by_job", (q) => q.eq("jobId", job._id)).unique();
   const workerSnapshot = readSnapshot(row?.snapshotJson);
-  const lifecycleSnapshot = readSnapshot(job.diagnosticJson);
   return lifecycleSnapshot ? mergeSnapshot(workerSnapshot, lifecycleSnapshot) : workerSnapshot;
 }
 

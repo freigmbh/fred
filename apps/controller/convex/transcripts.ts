@@ -2,7 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { action, internalMutation, internalQuery, mutation, type MutationCtx, type QueryCtx } from "./_generated/server";
-import { adminAuth, requireAdmin } from "./adminAuth";
+import { adminAuth, requireAdmin, requireAdminAction } from "./adminAuth";
 import { requireLease } from "./lease";
 import { transcriptFields } from "./schema";
 import { requireWorker, workerAuth } from "./workerAuth";
@@ -88,7 +88,7 @@ export const readTranscript = internalQuery({
 export const downloadTranscript = action({
   args: { ...adminAuth, transcriptId: v.id("transcripts") },
   handler: async (ctx, args): Promise<{ fileName: string; bytes: ArrayBuffer }> => {
-    requireAdmin(args.adminSecret);
+    await requireAdminAction(ctx, args.credential);
     const transcript = await ctx.runQuery(internal.transcripts.readTranscript, { transcriptId: args.transcriptId });
     const blob = transcript?.storageId && await ctx.storage.get(transcript.storageId);
     if (!transcript || !blob) throw new ConvexError("transcript_unavailable");
@@ -110,7 +110,7 @@ export const setCollection = internalMutation({
 export const setTranscriptCollection = mutation({
   args: { ...adminAuth, projectId: v.id("projects"), enabled: v.boolean() },
   handler: async (ctx, args) => {
-    requireAdmin(args.adminSecret);
+    await requireAdmin(ctx, args.credential);
     const project = await ctx.db.get(args.projectId);
     if (!project) throw new ConvexError("project_not_found");
     await switchCollection(ctx, project, args.enabled, "admin");

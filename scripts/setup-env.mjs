@@ -14,12 +14,13 @@ export const destinations = {
 };
 const backendKeys = ['REV', 'DASHBOARD_REV', 'INSTANCE_SECRET', 'INSTANCE_NAME', 'PORT', 'SITE_PROXY_PORT', 'DASHBOARD_PORT', 'POSTGRES_URL', 'DISABLE_BEACON', 'CONVEX_CLOUD_ORIGIN', 'CONVEX_SITE_ORIGIN', 'NEXT_PUBLIC_DEPLOYMENT_URL', 'APPLICATION_MAX_CONCURRENT_MUTATIONS', 'APPLICATION_MAX_CONCURRENT_NODE_ACTIONS', 'APPLICATION_MAX_CONCURRENT_QUERIES', 'APPLICATION_MAX_CONCURRENT_V8_ACTIONS', 'DISABLE_METRICS_ENDPOINT', 'DOCUMENT_RETENTION_DELAY', 'DO_NOT_REQUIRE_SSL', 'RUST_LOG'];
 const deploymentKeys = ['CONVEX_SELF_HOSTED_URL', 'CONVEX_SELF_HOSTED_ADMIN_KEY'];
-// Controller variables both the wizard and the Docker deploy job set. The wizard adds FRED_TOKEN_KEY, which the deploy job only creates
+// Controller variables the wizard, the Docker deploy job, and pilot deployments set. The wizard adds FRED_TOKEN_KEY, which the deploy job only creates
 // through ensureTokenKey. The deploy job adds ADMIN_SECRET from its .env; the wizard never asks for it, so it must not carry a copy that
 // could undo a rotation.
-export const controllerSettingKeys = ['WORKER_SECRET', 'GITLAB_WEBHOOK_SECRET', 'GITLAB_URL', 'BOT_USER_IDS_OTHER'];
+export const controllerSettingKeys = ['WORKER_SECRET', 'GITLAB_WEBHOOK_SECRET', 'GITLAB_URL', 'GITLAB_OAUTH_CLIENT_ID', 'GITLAB_OAUTH_CLIENT_SECRET', 'BOT_USER_IDS_OTHER'];
 const controllerKeys = [...controllerSettingKeys, 'FRED_TOKEN_KEY'];
-const workerKeys = ['CONVEX_URL', 'WORKER_SECRET', 'GITLAB_URL', 'OPENROUTER_API_TOKEN', 'WORKER_MODE', 'WORKER_FIXTURE_PROJECT_IDS', 'AI_REVIEW_LIVE', 'WORKER_CONCURRENCY'];
+// Worker keys the setup wizard writes to apps/worker/.env and pilot deployments render into the worker's environment file.
+export const workerKeys = ['CONVEX_URL', 'WORKER_SECRET', 'GITLAB_URL', 'OPENROUTER_API_TOKEN', 'WORKER_MODE', 'WORKER_FIXTURE_PROJECT_IDS', 'AI_REVIEW_LIVE', 'WORKER_CONCURRENCY'];
 
 const workerDirectory = fileURLToPath(new URL('../apps/worker/', import.meta.url));
 
@@ -29,6 +30,15 @@ function workerScript(code, input) {
   let loader;
   try { loader = require.resolve('tsx/esm'); } catch { throw new Error('Install workspace dependencies with pnpm install before setup'); }
   return spawnSync(process.execPath, ['--import', loader, '--input-type=module', '-e', code], { cwd: workerDirectory, input, encoding: 'utf8' });
+}
+
+// Checks worker settings against the installed worker's configuration schema without starting it. Returns the schema's
+// message when they are invalid, otherwise undefined.
+export function workerConfigError(values) {
+  const result = workerScript(
+    'import {readFileSync} from "node:fs"; import {Effect} from "effect"; import {readConfig} from "./src/config.ts"; const env=JSON.parse(readFileSync(0,"utf8")); Effect.runPromise(readConfig(env)).catch(e=>{console.error(e.message);process.exitCode=1})',
+    JSON.stringify(values));
+  return result.status === 0 ? undefined : result.stderr || 'Worker configuration validation failed.\n';
 }
 
 // Reads dotenv as data. Existing files are never sourced or evaluated by a shell.
@@ -172,10 +182,8 @@ async function main([command, root, draftPath, ...args]) {
     const required = [...deploymentKeys, 'WORKER_SECRET', 'GITLAB_WEBHOOK_SECRET', 'GITLAB_URL', 'FRED_TOKEN_KEY'];
     for (const key of required) if (!draft[key]) throw new Error(`${key}: required value is missing`);
     for (const [key, value] of Object.entries(draft)) validateValue(key, value);
-    const result = workerScript(
-      'import {readFileSync} from "node:fs"; import {Effect} from "effect"; import {readConfig} from "./src/config.ts"; const env=JSON.parse(readFileSync(0,"utf8")); Effect.runPromise(readConfig(env)).catch(e=>{console.error(e.message);process.exitCode=1})',
-      JSON.stringify({ ...outputs(draft).worker, ...(draft.WORKER_MODE === 'fixture' && !draft.AI_REVIEW_LIVE ? { AI_REVIEW_LIVE: '1' } : {}) }));
-    if (result.status !== 0) { process.stderr.write(result.stderr || 'Worker configuration validation failed.\n'); process.exitCode = 1; }
+    const error = workerConfigError({ ...outputs(draft).worker, ...(draft.WORKER_MODE === 'fixture' && !draft.AI_REVIEW_LIVE ? { AI_REVIEW_LIVE: '1' } : {}) });
+    if (error) { process.stderr.write(error); process.exitCode = 1; }
     else {
       console.log('Worker settings checked against the runtime schema. OpenRouter access and project permissions still need the supervised pilot.');
       if (draft.WORKER_MODE === 'fixture' && !draft.AI_REVIEW_LIVE) console.log('Fixture startup remains disabled until you set AI_REVIEW_LIVE=1.');

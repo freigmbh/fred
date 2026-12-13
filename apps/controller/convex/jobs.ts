@@ -1,16 +1,16 @@
 import { dispositionOf, readReviewResult } from "@fred/contracts";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
-import { mutation, query, type QueryCtx } from "./_generated/server";
+import { internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
 import { findingRevision, findingsFor, isPublished, publicationCurrent } from "./findingLifecycle";
 import { acknowledgeFindings, finishResolutions, storeResultFindings, validateResult } from "./jobFindings";
-import { failJob } from "./jobLifecycle";
+import { deferRateLimit, failJob, workerSnapshot } from "./jobLifecycle";
 import { captureJob } from "./diagnosticCapture";
 import { finishedBy, lastOwner, LEASE_MS, requireLease } from "./lease";
 import { recordOutcome, savedResult } from "./reviewOutcomes";
-import { failureReason } from "./schema";
+import { failureReason, reviewCriteria } from "./schema";
 import { requireWorker, workerAuth } from "./workerAuth";
-export { claim, listQueued } from "./jobQueue";
+export { claim, listQueued, reportPresence } from "./jobQueue";
 export { recordUsage, markUsageIncomplete, confirmUsage } from "./jobUsage";
 
 const leaseArgs = { ...workerAuth, jobId: v.id("reviewJobs"), leaseToken: v.string() };
@@ -51,7 +51,7 @@ export const previousFindings = query({
 });
 
 export const saveResult = mutation({
-  args: { ...leaseArgs, resultJson: v.string(), fredVersion: v.optional(v.string()) },
+  args: { ...leaseArgs, resultJson: v.string(), criteria: v.optional(reviewCriteria), fredVersion: v.optional(v.string()) },
   handler: async (ctx, args) => {
     requireWorker(args.workerSecret);
     const job = await ownedJob(ctx, args.jobId, args.leaseToken);
@@ -63,7 +63,7 @@ export const saveResult = mutation({
     const resultJson = JSON.stringify(result);
     if (job.status !== "running") throw new Error("analysis already finalized");
     await storeResultFindings(ctx, job, result);
-    await ctx.db.patch(job._id, { resultJson, fredVersion: args.fredVersion, status: "publishing", publicationAcks: [], findingRevision: await findingRevision(ctx, job) });
+    await ctx.db.patch(job._id, { resultJson, criteria: args.criteria, previousCriteria: undefined, fredVersion: args.fredVersion, status: "publishing", publicationAcks: [], findingRevision: await findingRevision(ctx, job) });
     await captureJob(ctx, job, { kind: "phase_started", phase: "publish", at: Date.now() });
   },
 });
@@ -117,7 +117,7 @@ export const supersede = mutation({
     if (finishedBy(await ctx.db.get(args.jobId), args.leaseToken, "superseded")) return;
     const job = await ownedJob(ctx, args.jobId, args.leaseToken);
     await ctx.db.patch(job._id, { status: "superseded", completedAt: Date.now() });
-    await captureJob(ctx, job, { kind: "superseded", phase: job.status === "publishing" ? "publish" : "context", at: Date.now(), reason: "new_head" });
+    await captureJob(ctx, job, { kind: "superseded", phase: job.status === "publishing" ? "publish" : "context", at: Date.now(), reason: "review_outdated" });
   },
 });
 
@@ -139,9 +139,17 @@ export const skip = mutation({
     const job = await ownedJob(ctx, args.jobId, args.leaseToken);
     if (job.status !== "running" || job.resultJson !== undefined) throw new Error("only unfinished analysis can be skipped");
     if (await openFindingFromIncompleteReview(ctx, job)) return { skipped: false };
-    await ctx.db.patch(job._id, { status: "skipped", completedAt: Date.now() });
+    await ctx.db.patch(job._id, { status: "skipped", criteria: job.previousCriteria, previousCriteria: undefined, completedAt: Date.now() });
     await captureJob(ctx, job, { kind: "skipped", phase: "context", at: Date.now(), reason: "unchanged" });
     return { skipped: true };
+  },
+});
+
+export const releaseRetry = internalMutation({
+  args: { jobId: v.id("reviewJobs"), retryAt: v.number() },
+  handler: async (ctx, { jobId, retryAt }) => {
+    const job = await ctx.db.get(jobId);
+    if (job?.status === "queued" && job.retryAt === retryAt) await ctx.db.patch(jobId, { retryAt: undefined });
   },
 });
 
@@ -149,9 +157,18 @@ export const fail = mutation({
   args: { ...leaseArgs, failureReason, message: v.optional(v.string()), diagnosticJson: v.optional(v.string()) },
   handler: async (ctx, args) => {
     requireWorker(args.workerSecret);
-    if (finishedBy(await ctx.db.get(args.jobId), args.leaseToken, "failed")) return;
-    const job = await ownedJob(ctx, args.jobId, args.leaseToken);
-    await failJob(ctx, job, args.failureReason, args.message, args.diagnosticJson);
+    const current = await ctx.db.get(args.jobId);
+    if (finishedBy(current, args.leaseToken, "failed")) return null;
+    if (finishedBy(current, args.leaseToken, "queued")) return "queued" as const;
+    if (finishedBy(current, args.leaseToken, "superseded")) return "superseded" as const;
+    const job = requireLease(current, args.leaseToken);
+    const snapshot = workerSnapshot(job, args.diagnosticJson);
+    if (args.failureReason === "error") {
+      const outcome = await deferRateLimit(ctx, job, snapshot);
+      if (outcome) return outcome;
+    }
+    await failJob(ctx, job, args.failureReason, args.message, snapshot);
+    return null;
   },
 });
 
@@ -164,6 +181,6 @@ export const interruptAnalysis = mutation({
     if (job.status !== "running") return;
     const message = args.message ?? "analysis interrupted; usage may be incomplete";
     await ctx.db.patch(job._id, { usageIncomplete: true, usageIncompleteReason: message });
-    await failJob(ctx, job, "error", message, args.diagnosticJson);
+    await failJob(ctx, job, "error", message, workerSnapshot(job, args.diagnosticJson));
   },
 });

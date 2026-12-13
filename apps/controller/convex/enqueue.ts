@@ -2,6 +2,7 @@ import { inFlightStatuses, triggerKind } from "@fred/contracts";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
+import { upsertDeveloper } from "./developers";
 import { capture, captureJob } from "./diagnosticCapture";
 import { denyReview } from "./jobLifecycle";
 import { checkPolicy } from "./policyInput";
@@ -10,35 +11,19 @@ import { upsertProject } from "./projects";
 import { provider } from "./schema";
 import { literals } from "./validators";
 
-async function upsertDeveloper(ctx: MutationCtx, owner: { gitlabUserId: string; username?: string | undefined; displayName?: string | undefined }) {
-  const existing = await ctx.db
-    .query("developers")
-    .withIndex("by_gitlab_user", (q) => q.eq("gitlabUserId", owner.gitlabUserId))
-    .unique();
-  const profile = {
-    ...(owner.username ? { username: owner.username } : {}),
-    ...(owner.displayName !== undefined ? { displayName: owner.displayName.trim() || undefined } : {}),
-  };
-  if (existing) {
-    await ctx.db.patch(existing._id, profile);
-    return (await ctx.db.get(existing._id))!;
-  }
-  const id = await ctx.db.insert("developers", {
-    gitlabUserId: owner.gitlabUserId,
-    ...(owner.username ? { username: owner.username } : {}),
-    ...(profile.displayName ? { displayName: profile.displayName } : {}),
-  });
-  return (await ctx.db.get(id))!;
-}
-
-async function supersedeQueued(ctx: MutationCtx, projectId: Id<"projects">, mrIid: number, p: Doc<"reviewJobs">["provider"]) {
-  const queued = await ctx.db
+async function recordPush(ctx: MutationCtx, projectId: Id<"projects">, mrIid: number, p: Doc<"reviewJobs">["provider"], before = Infinity) {
+  const pending = await ctx.db
     .query("reviewJobs")
     .withIndex("by_mr", (q) => q.eq("projectId", projectId).eq("mrIid", mrIid))
-    .filter((q) => q.and(q.eq(q.field("status"), "queued"), q.eq(q.field("provider"), p)))
+    .filter((q) => q.and(q.eq(q.field("provider"), p), q.or(q.eq(q.field("status"), "queued"), q.eq(q.field("status"), "running"))))
     .collect();
-  for (const job of queued) {
-    await ctx.db.patch(job._id, { status: "superseded" });
+  for (const job of pending) {
+    if (job._creationTime >= before) continue;
+    if (job.status === "running") {
+      await ctx.db.patch(job._id, { newerPush: true });
+      continue;
+    }
+    await ctx.db.patch(job._id, { status: "superseded", retryAt: undefined, ...(job.retryCount ? { completedAt: Date.now() } : {}) });
     await captureJob(ctx, job, { kind: "superseded", phase: "queue", at: Date.now(), reason: "new_head" });
   }
 }
@@ -81,14 +66,16 @@ export const enqueue = internalMutation({
         q.eq("projectId", project._id).eq("mrIid", args.mrIid).eq("headSha", args.headSha).eq("provider", args.provider).eq("status", status),
       ).first()));
     const outstanding = active.find((job) => job !== null);
+    if (args.kind === "push") {
+      await recordPush(ctx, project._id, args.mrIid, args.provider, (outstanding ?? latest)?._creationTime);
+    }
     const deliberate = args.kind === "re_requested" || args.kind === "reviewer_added";
     const retry = deliberate && (latest?.status === "failed" || latest?.status === "denied");
-    if (outstanding || (latest && !retry && args.kind !== "re_requested")) {
+    const checkCriteria = args.kind === "reviewer_added" && (latest?.status === "done" || latest?.status === "skipped" || latest?.checkCriteria);
+    if (outstanding || (latest && !retry && !checkCriteria && args.kind !== "re_requested")) {
       await capture(ctx, { ...context, jobId: outstanding?._id ?? latest?._id }, { kind: "duplicate", phase: "queue", at: Date.now(), reason: "duplicate_review" });
       return { result: "duplicate" as const };
     }
-
-    if (args.kind === "push") await supersedeQueued(ctx, project._id, args.mrIid, args.provider);
 
     const recovery = latest?.status === "failed" && retry && latest.resultJson !== undefined ? latest : undefined;
     const policyOwner = recovery ? await ctx.db.get(recovery.developerId) : developer;
@@ -115,6 +102,7 @@ export const enqueue = internalMutation({
       headSha: args.headSha,
       provider: args.provider,
       stageModels: pipeline,
+      ...(checkCriteria ? { checkCriteria } : {}),
       ...(project.collectTranscripts ? { collectTranscripts: true } : {}),
       status: "queued",
       developerId: developer._id,

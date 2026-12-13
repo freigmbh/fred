@@ -10,7 +10,7 @@ import schema from "./schema";
 import { delivery, fixtureProject, modules, testTokenKey } from "./test.setup";
 import { openToken } from "./tokenVault";
 
-const admin = { adminSecret: "test-admin" };
+const admin = { credential: "test-admin" };
 const worker = { workerSecret: "test-worker" };
 const claim = { ...worker, workerId: "test" };
 const changedPipeline = { detect: { model: "new-vendor/new-model", effort: "default" }, validate: { model: "anthropic/claude-fable-5.1", effort: "max" } };
@@ -63,7 +63,7 @@ function fakeGitlab() {
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.stubEnv("ADMIN_SECRET", admin.adminSecret);
+  vi.stubEnv("ADMIN_SECRET", admin.credential);
   vi.stubEnv("WORKER_SECRET", worker.workerSecret);
   vi.stubEnv("GITLAB_WEBHOOK_SECRET", "hook-test");
   vi.stubEnv("GITLAB_URL", "https://gitlab.invalid");
@@ -74,7 +74,7 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals();
 
 const catalog = [
   { id: "anthropic/claude-fable-5.1", label: "Fable", efforts: ["default", "low", "medium", "high", "xhigh", "max"], defaultEffort: "high" },
-  { id: "openai/gpt-6-astra", label: "Astra", efforts: ["default", "low", "medium", "high", "xhigh", "max"], defaultEffort: "medium" },
+  { id: "openai/gpt-6.2-sol", label: "Sol", efforts: ["default", "low", "medium", "high", "xhigh", "max"], defaultEffort: "medium" },
   { id: "new-vendor/new-model", label: "New model", efforts: ["default"], defaultEffort: "default" },
 ].map((model) => ({ ...model, contextLength: 100_000, maxCompletionTokens: 10_000, supportedParameters: ["tools"], reasoningMandatory: false }));
 
@@ -101,13 +101,14 @@ function webhook(t: Awaited<ReturnType<typeof setup>>, deliveryKey: string) {
 it("rejects every project and catalog function without the admin secret before asking GitLab", async () => {
   const { t, gitlab, projectId } = await connected();
   const requests = gitlab.requests;
-  for (const adminSecret of ["", "wrong", worker.workerSecret]) {
-    await expect(t.query(api.admin.projects, { adminSecret })).rejects.toThrow(/unauthorized/);
-    await expect(t.action(api.admin.refreshModels, { adminSecret })).rejects.toThrow(/unauthorized/);
-    await expect(t.action(api.admin.connectProject, { adminSecret, token: "glpat-second" })).rejects.toThrow(/unauthorized/);
-    await expect(t.action(api.admin.checkProject, { adminSecret, projectId })).rejects.toThrow(/unauthorized/);
-    await expect(t.mutation(api.admin.savePipeline, { adminSecret, projectId, stageModels: changedPipeline, expectedRevision: 1 })).rejects.toThrow(/unauthorized/);
-    await expect(t.mutation(api.admin.disconnectProject, { adminSecret, projectId })).rejects.toThrow(/unauthorized/);
+  for (const credential of ["", "wrong", worker.workerSecret]) {
+    await expect(t.query(api.admin.projects, { credential })).rejects.toThrow(/unauthorized/);
+    await expect(t.query(api.admin.modelNames, { credential })).rejects.toThrow(/unauthorized/);
+    await expect(t.action(api.admin.refreshModels, { credential })).rejects.toThrow(/unauthorized/);
+    await expect(t.action(api.admin.connectProject, { credential, token: "glpat-second" })).rejects.toThrow(/unauthorized/);
+    await expect(t.action(api.admin.checkProject, { credential, projectId })).rejects.toThrow(/unauthorized/);
+    await expect(t.mutation(api.admin.savePipeline, { credential, projectId, stageModels: changedPipeline, expectedRevision: 1 })).rejects.toThrow(/unauthorized/);
+    await expect(t.mutation(api.admin.disconnectProject, { credential, projectId })).rejects.toThrow(/unauthorized/);
   }
   expect(gitlab.requests).toBe(requests);
   expect(await t.run((ctx) => ctx.db.query("projectTokens").collect())).toHaveLength(1);
@@ -304,7 +305,7 @@ it("refreshes every SDK catalog page without a token and keeps per-model effort 
   expect(requests).toHaveLength(2);
   expect(new URL(requests[1]!.url).searchParams.get("offset")).toBe("500");
   for (const request of requests) {
-    expect(new URL(request.url).origin).toBe("https://openrouter.ai");
+    expect(new URL(request.url).origin).toBe("https://eu.openrouter.ai");
     expect(request.headers.has("Authorization")).toBe(false);
   }
   expect(await t.query(api.admin.projects, admin)).toMatchObject({
@@ -317,4 +318,11 @@ it("keeps the last catalog when the SDK cannot read the refresh response", async
   vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ data: [{ id: "broken-model" }] }), { headers: { "Content-Type": "application/json" } }));
   await expect(t.action(api.admin.refreshModels, admin)).rejects.toThrow(/model_catalog_refresh_failed/);
   expect(await t.query(api.admin.projects, admin)).toMatchObject({ catalog, fetchedAt: 10 });
+});
+
+it("names each catalog model by its label, and nothing before a catalog exists", async () => {
+  expect(await (await setup(false)).query(api.admin.modelNames, admin)).toEqual({});
+  expect(await (await setup()).query(api.admin.modelNames, admin)).toEqual({
+    "anthropic/claude-fable-5.1": "Fable", "openai/gpt-6.2-sol": "Sol", "new-vendor/new-model": "New model",
+  });
 });

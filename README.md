@@ -6,7 +6,7 @@ FRED supports GitLab only, by decision. It builds on GitLab's own model: project
 
 Each GitLab project reviews through its own FRED bot, the bot user of a project access token named `0 FRED`. The admin connects that token on the admin UI's Projects page and chooses the project's review pipeline, any compatible OpenRouter model and effort for each stage, without a worker restart. The controller stores tokens sealed. One `OPENROUTER_API_TOKEN` supplies model access.
 
-Project review rules live in root `REVIEW.md` and can reference skills elsewhere in the reviewed repo. The worker records observed usage, saves validated results before publication, and resumes interrupted publication without rerunning analysis.
+FRED reads `REVIEW.md` rules and `AGENTS.md` conventions from the target commit, from the root down to each changed folder. Rules can reference repository skills. The worker records observed usage, saves validated results before publication, and resumes interrupted publication without rerunning analysis.
 
 Configure the stack with `pnpm install`, then `pnpm run setup`. The wizard explains each setting, preserves existing values, and previews local files and controller updates before saving. See [the setup instructions](docs/run-locally.html#setup-wizard).
 
@@ -17,7 +17,7 @@ Configure the stack with `pnpm install`, then `pnpm run setup`. The wizard expla
 - [Set up GitLab](docs/setup-gitlab.html)
 - FREI maintainers: FREI's own deployment is in `docs/pilot/`, which the public mirror leaves out.
 
-Run offline checks with `pnpm test` and `pnpm -r typecheck`. Run the isolated local integration check with `pnpm fred dev verify`, or exercise OpenRouter with `pnpm fred dev verify --live openrouter`. Local checks capture GitLab effects and identify which integrations are simulated. Real GitLab acceptance and shared deployment require separate authorization.
+Run offline checks with `pnpm test` and `pnpm -r typecheck`. Run the isolated local integration check with `pnpm fred dev verify`, exercise OpenRouter with `pnpm fred dev verify --live openrouter`, or review a merge request in a local GitLab container with `pnpm fred dev verify --live gitlab`. Other local checks capture GitLab effects, and every check identifies which integrations are simulated. Acceptance on your own GitLab and shared deployment require separate authorization.
 
 ## Contributing, security, license
 

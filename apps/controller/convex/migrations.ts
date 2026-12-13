@@ -6,7 +6,7 @@ import { captureJob } from "./diagnosticCapture";
 import { dayOf } from "./month";
 import { loadSettings } from "./settings";
 import { outcomeFindings, recordOutcome } from "./reviewOutcomes";
-import { rollUpUsage } from "./usageRollups";
+import { microUsdOf, rollUpUsage } from "./usageRollups";
 
 // One-off: stamps `day` on usage rows written before the column existed, 500 per call. Repeat until `remaining` is false.
 export const backfillUsageDay = internalMutation({
@@ -55,6 +55,25 @@ export const backfillReviewOutcomes = internalMutation({
       inserted++;
     }
     return { inserted, cursor: page.continueCursor, remaining: !page.isDone };
+  },
+});
+
+// One-off: sets `costMicroUsd` on every job and its reviewOutcomes row from the job's rolled-up ledger rows, 10 jobs per
+// call, oldest first. Pass the returned `cursor` back until `remaining` is false. It recomputes rather than adds, so a rerun
+// changes nothing, and rows backfillUsageRollups has not folded yet are left to it. admin.reviewStats under-reports spend
+// until this has run once. Ten jobs keep a call under Convex's 16 MiB read limit even at the 1 MiB document limit.
+export const backfillJobCosts = internalMutation({
+  args: { cursor: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const page = await ctx.db.query("reviewJobs").paginate({ numItems: 10, cursor: args.cursor ?? null });
+    for (const job of page.page) {
+      const rows = await ctx.db.query("usageEvents").withIndex("by_job", (q) => q.eq("jobId", job._id)).collect();
+      const costMicroUsd = rows.reduce((sum, row) => sum + (row.rolledUp ? microUsdOf(row.costUsd) : 0), 0);
+      await ctx.db.patch(job._id, { costMicroUsd });
+      const outcome = await ctx.db.query("reviewOutcomes").withIndex("by_job", (q) => q.eq("jobId", job._id)).unique();
+      if (outcome) await ctx.db.patch(outcome._id, { costMicroUsd });
+    }
+    return { cursor: page.continueCursor, remaining: !page.isDone };
   },
 });
 

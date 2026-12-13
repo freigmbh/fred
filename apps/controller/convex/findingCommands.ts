@@ -126,20 +126,26 @@ export async function claimCommand(ctx: MutationCtx, workerId: string) {
       if (saved?.job.status === "queued" && saved.job.projectId === command.projectId
         && saved.job.mrIid === command.mrIid && saved.job.provider === command.provider) continue;
     }
-    const project = await ctx.db.get(command.projectId);
-    if (!project) throw new Error("finding command project missing");
-    const credential = await projectCredential(ctx, project);
-    if (!credential) {
+    const metadata = await commandMetadata(ctx, command);
+    if (!metadata) {
       await ctx.db.patch(command._id, { status: "failed", failure: unconnectedProject });
       await replyFailure(ctx, command, (command.leaseGeneration ?? 0) + 1, unconnectedProject);
       continue;
     }
     const lease = { ...grantLease(command, workerId, now), status: command.resultJson ? "publishing" as const : "running" as const };
     await ctx.db.patch(command._id, lease);
-    return { ...command, ...lease, kind: "finding_command" as const, gitlabProjectId: project.gitlabProjectId,
-      gitlabBotUserId: credential.botUserId, gitlabBotUserIds: credential.botUserIds, gitlabToken: credential.token };
+    return { ...metadata, ...lease };
   }
   return null;
+}
+
+export async function commandMetadata(ctx: QueryCtx, command: Command) {
+  const project = await ctx.db.get(command.projectId);
+  if (!project) throw new Error("finding command project missing");
+  const credential = await projectCredential(ctx, project);
+  if (!credential) return null;
+  return { ...command, kind: "finding_command" as const, gitlabProjectId: project.gitlabProjectId,
+    gitlabBotUserId: credential.botUserId, gitlabBotUserIds: credential.botUserIds, gitlabToken: credential.token };
 }
 
 export const heartbeat = mutation({ args: auth, handler: async (ctx, args) => {

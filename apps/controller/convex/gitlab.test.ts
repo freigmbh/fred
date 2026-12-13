@@ -5,7 +5,7 @@ import pushWhileAssigned from "../../../fixtures/webhooks/push-while-assigned.js
 import reRequested from "../../../fixtures/webhooks/re-requested.json";
 import reviewerAdded from "../../../fixtures/webhooks/reviewer-added.json";
 import reviewerAddedGitlab18 from "../../../fixtures/webhooks/reviewer-added-gitlab-18.0.json";
-import { detectTrigger, parseWebhook } from "./gitlab";
+import { detectTrigger, parseWebhook, sizeLabelHead } from "./gitlab";
 
 // 901 is this project's FRED bot, 801 another project's FRED bot, and 300 a bot outside FRED.
 const botId = "901";
@@ -22,6 +22,34 @@ describe("parseWebhook", () => {
     expect(parseWebhook({ object_kind: "push" })).toEqual({ kind: "other" });
     expect(parseWebhook("nonsense")).toEqual({ kind: "other" });
     expect(parseWebhook({ object_kind: "merge_request", user: { id: 1 } })).toMatchObject({ kind: "invalid" });
+  });
+});
+
+describe("sizeLabelHead", () => {
+  const eventOf = (body: unknown) => {
+    const parsed = parseWebhook(body);
+    if (parsed.kind !== "merge_request") throw new Error(`fixture did not parse: ${JSON.stringify(parsed)}`);
+    return parsed.event;
+  };
+  const withAction = (action: string, changes: object = {}) =>
+    eventOf({ ...commentOnly, object_attributes: { ...commentOnly.object_attributes, action, oldrev: undefined }, changes });
+
+  it("keeps reviewer assignments after a fork is deleted and skips its branch lookup on reopen", () => {
+    const object_attributes = { ...reviewerAdded.object_attributes, source_project_id: null };
+    expect(triggerOf({ ...reviewerAdded, object_attributes })?.kind).toBe("reviewer_added");
+    const reopened = eventOf({ ...reviewerAdded, object_attributes: { ...object_attributes, action: "reopen" } });
+    expect(sizeLabelHead(reopened)).toBeUndefined();
+  });
+
+  it("counts the delivered head on open, a push, and a new target branch, the source branch on reopen, and nothing else", () => {
+    const head = commentOnly.object_attributes.last_commit.id;
+    expect(sizeLabelHead(eventOf(pushWhileAssigned))).toBe(pushWhileAssigned.object_attributes.last_commit.id);
+    expect(sizeLabelHead(withAction("open"))).toBe(head);
+    expect(sizeLabelHead(withAction("update", { target_branch: { previous: "main", current: "release" } }))).toBe(head);
+    expect(sizeLabelHead(withAction("reopen"))).toEqual({ sourceProjectId: "7", sourceBranch: "feature/booking-validation" });
+    expect(sizeLabelHead(eventOf(commentOnly))).toBeUndefined();
+    expect(sizeLabelHead(eventOf(reviewerAdded))).toBeUndefined();
+    expect(sizeLabelHead(withAction("merge"))).toBeUndefined();
   });
 });
 

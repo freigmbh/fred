@@ -14,14 +14,15 @@ export const disposition = z.enum(["open", "fixed", "dismissed", "retracted"]);
 export const provider = z.enum(["claude", "codex", "fred"]);
 export const retiredProviders = provider.exclude(["fred"]).options;
 
-// One stage 1 candidate. Permissive by design, validated in stage 2.
+// One stage 1 candidate. Permissive by design, validated in stage 2. The field descriptions reach the model as the
+// submit_review parameter docs, so they are the one place that says how to fill a field.
 export const candidate = z.object({
-  file: z.string().min(1),
-  line: z.number().int().positive().optional(),
-  oldLine: z.number().int().positive().optional(),
+  file: z.string().min(1).describe("Path from the repository root."),
+  line: z.number().int().positive().optional().describe("The changed line that best locates the finding, numbered in the file at the head. Omit when no changed line does."),
+  oldLine: z.number().int().positive().optional().describe("For a deleted line, in place of line: its oldLine in the full patch. Omit when the full patch does not show the line."),
   severity,
-  title: z.string().min(1),
-  body: z.string().min(1),
+  title: z.string().min(1).describe("One line naming the problem."),
+  body: z.string().min(1).describe("The explanation, published to the merge request author as written."),
 });
 
 // A finding as the worker stores it and as the reference's findings table

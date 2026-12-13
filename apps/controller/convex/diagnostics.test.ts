@@ -120,16 +120,18 @@ it.each(([
   expect(JSON.stringify(retained) + notes[0]?.body).not.toMatch(/PRIVATE_SOURCE|sk-private/);
 });
 
-it("queues one safe local input-limit failure comment", async () => {
+it.each([
+  [{ category: "invalid_request", code: "review_input_too_large" }, "Review input exceeds FRED's initial prompt limit"],
+  [{ category: "checkout", code: "target_checkout_failed" }, "FRED could not fetch the target commit"],
+] as const)("queues one safe failure comment for %j", async (failure, message) => {
   const t = await setup();
   const { lease } = await running(t);
-  const failure = { category: "invalid_request", code: "review_input_too_large" };
   const args = { ...lease, failureReason: "error" as const, message: "PRIVATE_SOURCE", diagnosticJson: JSON.stringify({ ...snapshot(), failure }) };
   await t.mutation(api.jobs.fail, args);
   await t.mutation(api.jobs.fail, args);
   const notes = await t.run((ctx) => ctx.db.query("mrNotes").collect());
   expect(notes).toHaveLength(1);
-  expect(notes[0]?.body).toContain("Review input exceeds FRED's initial prompt limit");
+  expect(notes[0]?.body).toContain(message);
   expect(notes[0]?.body).not.toContain("PRIVATE_SOURCE");
 });
 

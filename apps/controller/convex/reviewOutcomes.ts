@@ -34,6 +34,11 @@ export async function outcomeFindings(ctx: Pick<QueryCtx, "db">, jobId: Id<"revi
   return { findings: { blocking, should_fix, nit }, validatorRejected: rejected };
 }
 
+// Whether a done review posted no finding, which is what the admin UI counts as clean. The stored `clean` keeps the
+// published label, which also reads clean when only nits were posted.
+export const postedNothing = (row: { findings: { blocking: number; should_fix: number; nit: number } }) =>
+  row.findings.blocking + row.findings.should_fix + row.findings.nit === 0;
+
 // Inserts the reviewOutcomes row of a job completed at `completedAt`. Called once per job, by jobs.complete and the backfill,
 // which skips jobs that have a row.
 export async function recordOutcome(ctx: MutationCtx, job: Job, completedAt: number) {
@@ -41,5 +46,6 @@ export async function recordOutcome(ctx: MutationCtx, job: Job, completedAt: num
     : { claimWaitMs: Math.round(job.claimedAt - job._creationTime), runMs: Math.round(completedAt - job.claimedAt) };
   await ctx.db.insert("reviewOutcomes", {
     jobId: job._id, provider: job.provider, completedAt, clean: verdictOf(job) === "clean", ...await outcomeFindings(ctx, job._id), ...latency,
+    costMicroUsd: job.costMicroUsd ?? 0,
   });
 }

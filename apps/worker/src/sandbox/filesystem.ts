@@ -69,7 +69,9 @@ export const makeCheckoutFilesystem = (checkoutPath: string) => Effect.gen(funct
     read(requested).pipe(Effect.catch((error) => isMissing(error) ? Effect.succeed(undefined) : Effect.fail(error)));
 
   const files: string[] = [];
+  const directories = new Set<string>();
   const walk = (directory: string): Effect.Effect<void, SandboxError> => Effect.gen(function* () {
+    directories.add(directory);
     const entries = yield* io("Cannot list checkout files.", () => readdir(path.join(root, directory), { withFileTypes: true }));
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (entry.name.toLowerCase() === ".git" || entry.isSymbolicLink()) continue;
@@ -82,7 +84,7 @@ export const makeCheckoutFilesystem = (checkoutPath: string) => Effect.gen(funct
     }
   });
   yield* walk("");
-  return { files, read, readOptional };
+  return { files, directories, read, readOptional };
 });
 
 export type CheckoutFilesystem = Effect.Success<ReturnType<typeof makeCheckoutFilesystem>>;

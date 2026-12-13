@@ -5,6 +5,7 @@ import { Effect, Layer } from "effect";
 import { expect, it } from "vitest";
 import { Git } from "../git";
 import { makeDiffCatalog } from "../diffCatalog";
+import { makeFindingCatalog } from "../findingCatalog";
 import { fixtureContext } from "../fixtures";
 import { ReviewProvider, type UsageSnapshot } from "../provider";
 import { detectionPrompt, maximumPromptBytes, validationPrompt } from "../prompts";
@@ -32,15 +33,14 @@ it("reviews generated 653-file input through continued scoped patches in both re
     checkoutPath = checkout.path;
     expect(yield* Effect.promise(() => readFile(join(checkout.path, "src/counter.ts"), "utf8"))).toContain("return input || 1");
     yield* Effect.promise(() => expect(stat(join(checkout.path, "src/assertAvailable.ts"))).rejects.toMatchObject({ code: "ENOENT" }));
-    const review = yield* Effect.promise(() => readFile(join(checkout.path, "REVIEW.md"), "utf8"));
-    const workspace = yield* openWorkspace(checkout.path);
-    const input = { context: fixture.context, botUserIds: [3], diffCatalog: catalog, instructions: { review, conventions: "" }, skills: workspace.skills.entries, previous: [] };
+    const workspace = yield* openWorkspace(checkout.path, checkout.path, catalog.entries);
+    const input = { context: fixture.context, botUserIds: [3], diffCatalog: catalog, instructions: workspace.instructions, skills: workspace.skills.entries, findingCatalog: makeFindingCatalog([]) };
     const detectPrompt = yield* detectionPrompt(input);
     expect(detectPrompt.text).not.toContain("return input || 1");
     expect(detectPrompt.text).not.toContain("export function assertAvailable");
     expect(detectPrompt.text).toContain("The catalog is available through list_diffs");
     const provider = yield* ReviewProvider;
-    const common = { workspace, secrets: [], model: "google/gemini-3.1-pro-preview", effort: "default" as const };
+    const common = { workspace, findingCatalog: input.findingCatalog, secrets: [], model: "google/gemini-3.1-pro-preview", effort: "default" as const };
     const detected = yield* provider.run({ ...common, stage: "detect", schema: stage1Output, toolSchema: stage1Output, prompt: detectPrompt.text,
       diffCatalog: trackDiffReads(catalog, "detect", reads, listings), onUsage: (sample) => Effect.sync(() => { usage.push({ stage: "detect", sample }); }) });
     const validatePrompt = yield* validationPrompt(input, detected.output.candidates);

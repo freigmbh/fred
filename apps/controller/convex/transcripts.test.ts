@@ -5,7 +5,7 @@ import schema from "./schema";
 import { connectProject, delivery, modules, testTokenKey } from "./test.setup";
 
 const auth = { workerSecret: "test-worker-secret" };
-const admin = { adminSecret: "test-admin-secret" };
+const admin = { credential: "test-admin-secret" };
 const project = { gitlabProjectId: "42", path: "group/repo" };
 const trigger = { project, mrIid: 1, headSha: "A", provider: "fred" as const, kind: "push" as const, triggeredBy: "7", budgetOwner: { gitlabUserId: "7" } };
 const attempt = { stage: "detect" as const, model: "m", effort: "high", outcome: "failed" as const, turns: 2, toolCalls: 1, durationMs: 50 };
@@ -14,7 +14,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-10-01T10:00:00Z"));
   vi.stubEnv("WORKER_SECRET", auth.workerSecret);
-  vi.stubEnv("ADMIN_SECRET", admin.adminSecret);
+  vi.stubEnv("ADMIN_SECRET", admin.credential);
   vi.stubEnv("FRED_TOKEN_KEY", testTokenKey);
   vi.stubEnv("FRED_MAINTENANCE_MODE", undefined);
 });
@@ -50,7 +50,7 @@ describe("transcript collection", () => {
     await t.run(async (ctx) => { await ctx.db.insert("settings", { globalEnabled: true, defaultBudgetUsd: 3000, orgTimezone: "Europe/Berlin" }); });
     const projectId = await connectProject(t, project);
     const enable = { projectId, enabled: true };
-    await expect(t.mutation(api.admin.setTranscriptCollection, { adminSecret: "wrong", ...enable })).rejects.toThrow(/unauthorized/);
+    await expect(t.mutation(api.admin.setTranscriptCollection, { credential: "wrong", ...enable })).rejects.toThrow(/unauthorized/);
     await t.mutation(api.admin.setTranscriptCollection, { ...admin, ...enable });
     const { projects } = await t.query(api.admin.projects, admin);
     expect(projects).toMatchObject([{ projectId, collectTranscripts: true }]);
@@ -92,7 +92,7 @@ describe("transcript collection", () => {
     const { t, job, lease, stored } = await running(true);
     await t.action(api.transcripts.store, { ...lease, ...attempt, file: file() });
     const transcriptId = (await stored()).rows[0]!._id;
-    await expect(t.action(api.admin.downloadTranscript, { adminSecret: "wrong", transcriptId })).rejects.toThrow(/unauthorized/);
+    await expect(t.action(api.admin.downloadTranscript, { credential: "wrong", transcriptId })).rejects.toThrow(/unauthorized/);
     const download = await t.action(api.admin.downloadTranscript, { ...admin, transcriptId });
     expect(download.fileName).toBe(`fred-${job._id}-detect-g1.json.gz`);
     expect(new TextDecoder().decode(download.bytes)).toBe("gzipped transcript");

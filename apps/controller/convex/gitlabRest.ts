@@ -1,4 +1,4 @@
-import { gitlabApiBase } from "./gitlabConfig";
+import { gitlabApiBase, gitlabWebUrl } from "./gitlabConfig";
 
 // GitLab answers worth retrying later: request timeout, rate limit, and server errors.
 export function retryableStatus(status: number) {
@@ -23,3 +23,15 @@ export function gitlabRest(token: string, fetcher: typeof fetch = fetch) {
 }
 
 export type GitLabRest = NonNullable<ReturnType<typeof gitlabRest>>;
+
+// Sends GraphQL queries to GITLAB_URL as one project access token, under the same timeout and redirect rule as gitlabRest.
+// Null without a usable GITLAB_URL.
+export function gitlabGraphql(token: string, fetcher: typeof fetch = fetch) {
+  const web = gitlabWebUrl();
+  if (web === null) return null;
+  return (query: string, variables: Record<string, unknown>) => fetcher(`${web}/api/graphql`, {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ query, variables }),
+  });
+}

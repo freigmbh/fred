@@ -1,7 +1,7 @@
 import { ConvexError } from "convex/values";
 import { z } from "zod";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ensureReviewLabels, inspectProjectToken, reviewLabels } from "./gitlabTokens";
+import { ensureLabels, inspectProjectToken, reviewLabels } from "./gitlabTokens";
 import { testTokenKey } from "./test.setup";
 import { openToken, sealToken } from "./tokenVault";
 
@@ -94,12 +94,17 @@ describe("inspectProjectToken", () => {
   ])("refuses $refusal with the sentence the admin sees", async ({ overrides, message }) => {
     expect(await refusal(inspectProjectToken(token, gitlab(overrides).fetcher))).toHaveProperty("data", { code: "project_token", message });
   });
+
+  it("reports GitLab being unreachable as gitlab_unavailable, not as a problem with the token", async () => {
+    const offline: typeof fetch = () => Promise.reject(new TypeError("fetch failed"));
+    expect(await refusal(inspectProjectToken(token, offline))).toHaveProperty("data", { code: "gitlab_unavailable", message: "GitLab is unreachable from the controller. Try again." });
+  });
 });
 
-describe("ensureReviewLabels", () => {
+describe("ensureLabels", () => {
   it("creates only the review labels the project cannot see, counting group labels", async () => {
     const api = gitlab({ labels: () => Response.json([{ name: "fred-review::clean" }, { name: "fred-review::other" }]) });
-    expect(await ensureReviewLabels(token, "7", api.fetcher)).toEqual(["fred-review::findings"]);
+    expect(await ensureLabels(token, "7", reviewLabels, api.fetcher)).toEqual(["fred-review::findings"]);
     expect(api.calls[0]?.url.searchParams.get("include_ancestor_groups")).toBe("true");
     const created = api.calls.filter((call) => call.method === "POST");
     expect(created.map((call) => JSON.parse(call.body ?? "null"))).toEqual([reviewLabels[1]]);

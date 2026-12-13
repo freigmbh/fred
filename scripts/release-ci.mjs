@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { changeTypes, gitIn, parseTitle, planRelease, releaseNotes } from './release.mjs';
 
 // GitLab CI steps of a release. `node scripts/release-ci.mjs <command>`:
@@ -38,10 +40,14 @@ async function gitlab(path, init, accepted = []) {
   return response.status;
 }
 
+export async function hasRelease(tag) {
+  return await gitlab(`/releases/${tag}`, { method: 'GET' }, [404]) !== 404;
+}
+
 async function publish() {
   const { version, sha } = JSON.parse(readFileSync('release.json', 'utf8'));
   const tag = `v${version}`;
-  if (await gitlab(`/releases/${tag}`, { method: 'GET' }, [404]) !== 404) return console.log(`${tag} is already released; nothing to publish.`);
+  if (await hasRelease(tag)) return console.log(`${tag} is already released; nothing to publish.`);
   const packagePath = `/packages/generic/fred/${version}/release.tar.gz`;
   await gitlab(packagePath, { method: 'PUT', body: readFileSync('release.tar.gz') });
   await gitlab('/releases', {
@@ -55,12 +61,14 @@ async function publish() {
   console.log(`Released ${tag}: ${env('CI_PROJECT_URL')}/-/releases/${tag}`);
 }
 
-const commands = { 'lint-title': lintTitle, prepare, publish };
-try {
-  const command = commands[process.argv[2]];
-  if (!command) throw new Error(`Usage: node scripts/release-ci.mjs ${Object.keys(commands).join('|')}`);
-  await command();
-} catch (error) {
-  process.stderr.write(`${error.message}\n`);
-  process.exitCode = 1;
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const commands = { 'lint-title': lintTitle, prepare, publish };
+  try {
+    const command = commands[process.argv[2]];
+    if (!command) throw new Error(`Usage: node scripts/release-ci.mjs ${Object.keys(commands).join('|')}`);
+    await command();
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+  }
 }

@@ -9,3 +9,4 @@ export * from "./decisionPublication";
 export * from "./models";
 export * from "./jobs";
 export * from "./markers";
+export * from "./development";

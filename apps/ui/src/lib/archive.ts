@@ -11,10 +11,11 @@ export function availableTranscripts(rows: readonly ExportRow[]) {
   return rows.flatMap((row) => (row.available === true && typeof row._id === "string" ? [row._id as TranscriptId] : []));
 }
 
-// The archive's file name in local time to the minute: fred-export-2026-10-04-2231.zip.
+// The archive's file name in local time to the minute, the time set apart so it never reads as a year:
+// fred-export-2026-10-04_22-31.zip.
 export function archiveName(at: Date) {
   const pad = (value: number) => String(value).padStart(2, "0");
-  return `fred-export-${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}-${pad(at.getHours())}${pad(at.getMinutes())}.zip`;
+  return `fred-export-${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}_${pad(at.getHours())}-${pad(at.getMinutes())}.zip`;
 }
 
 // The contents of manifest.json. `tables` keeps the controller's order, so it reads like the manifest the UI started from.

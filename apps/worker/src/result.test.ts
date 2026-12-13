@@ -25,13 +25,13 @@ describe("validated publication intent", () => {
 
   it("acknowledges every visible summary finding before optional inline publication", async () => {
     const result = await Effect.runPromise(buildResult({ jobId: "fixture-job", botUserIds: [3], candidates, validation, previous: [], context: fixtureContext, hints: [] }));
-    expect(result.effects[0]).toMatchObject({ kind: "summary", findingIndexes: [0], body: expect.stringMatching(/^FRED review\. Reviewed range: /) });
+    expect(result.effects[0]).toMatchObject({ kind: "summary", findingIndexes: [0], body: expect.stringMatching(/^\*\*FRED review\*\* · 🟠 1 should fix\n\n- 🟠 \[.+\]\(.+\/diffs#fred-finding-0\)\n\n/) });
     expect(result.effects[1]).toMatchObject({ kind: "finding", findingIndex: 0 });
   });
 
   it("signs the summary note with the FRED version that wrote it", async () => {
     const result = await Effect.runPromise(buildResult({ jobId: "fixture-job", botUserIds: [3], candidates, validation, previous: [], context: fixtureContext, hints: [], fredVersion: "0.3.1" }));
-    expect(result.effects[0]).toMatchObject({ kind: "summary", body: expect.stringMatching(/\n\n<sub>FRED 0\.3\.1<\/sub>$/) });
+    expect(result.effects[0]).toMatchObject({ kind: "summary", body: expect.stringMatching(/ · FRED 0\.3\.1<\/sub>$/) });
   });
 
   it("retains a confirmed deleted-file finding in the summary without fabricating an inline position", async () => {

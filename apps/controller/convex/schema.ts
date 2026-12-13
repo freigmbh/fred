@@ -16,10 +16,14 @@ export const failureReason = v.union(
 );
 
 export const stage = literals(stages.options);
+export const usageStage = { stage, stageId: v.optional(v.string()) };
 
 // Stored selections stay loose: historical jobs hold models and efforts the current contract rejects.
 const modelSelection = v.object({ model: v.string(), effort: v.string() });
 export const stageModels = v.object({ detect: modelSelection, validate: modelSelection });
+export const reviewCriteria = v.object({
+  fingerprint: v.string(), baseSha: v.string(), skills: v.array(v.string()), guides: v.array(v.string()),
+});
 const retiredReviewModels = v.object({ claude: stageModels, codex: stageModels });
 
 export const catalogModel = v.object({
@@ -95,7 +99,15 @@ export default defineSchema({
     displayName: v.optional(v.string()),
     blocked: v.optional(v.boolean()),
     blockedReason: v.optional(v.string()),
+    admin: v.optional(v.boolean()),
   }).index("by_gitlab_user", ["gitlabUserId"]),
+
+  // One signed-in browser. The credential itself is never stored, only its SHA-256.
+  sessions: defineTable({
+    developerId: v.id("developers"),
+    tokenHash: v.string(),
+    expiresAt: v.number(),
+  }).index("by_token", ["tokenHash"]).index("by_expiry", ["expiresAt"]),
 
   budgets: defineTable({
     developerId: v.id("developers"),
@@ -106,6 +118,8 @@ export default defineSchema({
     gitlabProjectId: v.string(),
     path: v.string(),
     collectTranscripts: v.optional(v.boolean()),
+    // Size label switch: when true, every push to an open MR sets one fred-size:: label from its changed code lines.
+    sizeLabels: v.optional(v.boolean()),
     // The review pipeline new jobs snapshot at enqueue. Set when the project is connected; the revision guards stale saves.
     stageModels: v.optional(stageModels),
     pipelineRevision: v.optional(v.number()),
@@ -136,15 +150,27 @@ export default defineSchema({
     allowed: v.boolean(),
   }).index("by_project_provider", ["projectId", "provider"]),
 
+  workers: defineTable({
+    workerId: v.string(), lastSeenAt: v.number(), requestId: v.number(),
+    workId: v.optional(v.union(v.id("reviewJobs"), v.id("findingCommands"))),
+    leaseGeneration: v.optional(v.number()),
+  }).index("by_worker", ["workerId"]).index("by_last_seen", ["lastSeenAt"]),
+
   reviewJobs: defineTable({
     projectId: v.id("projects"),
     mrIid: v.number(),
     headSha: v.string(),
     previousReviewedSha: v.optional(v.string()),
+    previousCriteria: v.optional(reviewCriteria),
+    criteria: v.optional(reviewCriteria),
+    checkCriteria: v.optional(v.boolean()),
     stageModels: v.optional(stageModels),
     collectTranscripts: v.optional(v.boolean()),
     provider,
     status: jobStatus,
+    newerPush: v.optional(v.boolean()),
+    retryAt: v.optional(v.number()),
+    retryCount: v.optional(v.number()),
     developerId: v.id("developers"),
     triggeredBy: v.string(),
     failureReason: v.optional(failureReason),
@@ -164,12 +190,15 @@ export default defineSchema({
     diagnosticJson: v.optional(v.string()),
     publicationAcks: v.optional(v.array(v.object({ key: v.string(), discussionId: v.optional(v.string()), noteId: v.optional(v.string()) }))),
     usageIncomplete: v.optional(v.boolean()),
-    usageConfirmedStages: v.optional(v.array(stage)),
+    usageConfirmedStages: v.optional(v.array(v.string())),
     usageIncompleteReason: v.optional(v.string()),
     deliveryKey: v.optional(v.string()),
     deadlineAt: v.optional(v.number()),
     // The day of the job's first priced usage row. Set once by the rollup writer; the job counts as one review there.
     firstUsageDay: v.optional(v.string()),
+    // Spend so far in micro-dollars: the sum of the job's rolled-up ledger rows, kept by the rollup writer. Absent before
+    // the first row, and on jobs older than migrations.backfillJobCosts.
+    costMicroUsd: v.optional(v.number()),
   })
     .index("by_project", ["projectId"])
     .index("by_status_provider", ["status", "provider"])
@@ -178,8 +207,13 @@ export default defineSchema({
     .index("by_usage_incomplete", ["usageIncomplete"])
     .index("by_legacy_deadline", ["status", "leaseExpiresAt", "deadlineAt"])
     .index("by_mr", ["projectId", "mrIid"])
+    .index("by_mr_provider_status_completed", ["projectId", "mrIid", "provider", "status", "completedAt"])
     .index("by_dedupe", ["projectId", "mrIid", "headSha", "provider"])
-    .index("by_dedupe_status", ["projectId", "mrIid", "headSha", "provider", "status"]),
+    .index("by_dedupe_status", ["projectId", "mrIid", "headSha", "provider", "status"])
+    // The reviews charged to one developer, for the developer's own page: per status for the jobs in flight, by completion
+    // time for the ones that ran to an end.
+    .index("by_developer_status", ["developerId", "status"])
+    .index("by_developer_completed", ["developerId", "completedAt"]),
 
   diagnosticSnapshots: defineTable({ jobId: v.id("reviewJobs"), snapshotJson: v.string() }).index("by_job", ["jobId"]),
 
@@ -219,7 +253,7 @@ export default defineSchema({
     day: v.optional(v.string()),
     provider,
     model: v.string(),
-    stage,
+    ...usageStage,
     inputTokens: v.number(),
     cachedInputTokens: v.number(),
     outputTokens: v.number(),
@@ -275,6 +309,8 @@ export default defineSchema({
     validatorRejected: v.number(),
     claimWaitMs: v.optional(v.number()),
     runMs: v.optional(v.number()),
+    // The job's costMicroUsd, copied at completion and kept current by late usage reports.
+    costMicroUsd: v.optional(v.number()),
   }).index("by_completed", ["completedAt"]).index("by_job", ["jobId"]),
 
   reviewFailures: defineTable({
@@ -292,7 +328,7 @@ export default defineSchema({
     developerId: v.optional(v.id("developers")),
     triggeredBy: v.optional(v.string()),
     at: v.number(),
-  }).index("by_at", ["at"]).index("by_kind_at", ["kind", "at"]).index("by_job", ["jobId"]),
+  }).index("by_at", ["at"]).index("by_kind_at", ["kind", "at"]).index("by_job", ["jobId"]).index("by_developer", ["developerId", "at"]),
 
   findings: defineTable({
     jobId: v.id("reviewJobs"),

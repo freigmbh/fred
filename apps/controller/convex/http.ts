@@ -3,7 +3,8 @@ import { httpRouter } from "convex/server";
 import { internal } from "./_generated/api";
 import { httpAction, type ActionCtx } from "./_generated/server";
 import { handleFindingCommand } from "./findingCommandWebhook";
-import { detectTrigger, parseWebhook } from "./gitlab";
+import { detectTrigger, parseWebhook, sizeLabelHead } from "./gitlab";
+import type { Target } from "./sizeLabels";
 import { matchesSecret } from "./sharedSecret";
 
 function json(body: unknown, status = 200) {
@@ -20,6 +21,13 @@ async function recordWebhook(ctx: ActionCtx, event: Omit<DiagnosticEvent, "phase
   try {
     await ctx.runMutation(internal.diagnostics.webhook, { ...identity, eventJson: JSON.stringify({ ...event, phase: "webhook", at: Date.now() }) });
   } catch { console.warn("FRED webhook diagnostic recording failed"); }
+}
+
+// Schedules the MR's size label when its project has size labels on. Best-effort, so it never fails a review trigger.
+async function requestSizeLabel(ctx: ActionCtx, target: Target) {
+  try {
+    await ctx.runMutation(internal.sizeLabels.request, target);
+  } catch { console.warn("FRED size label request failed"); }
 }
 
 const gitlabWebhook = httpAction(async (ctx, request) => {
@@ -56,6 +64,8 @@ const gitlabWebhook = httpAction(async (ctx, request) => {
       await recordWebhook(ctx, { kind: "webhook_ignored", reason: "unconfigured" }, identity);
       return json({ ignored: true, reason: "project not connected to FRED" });
     }
+    const sizeHead = sizeLabelHead(parsed.event);
+    if (sizeHead !== undefined) await requestSizeLabel(ctx, { ...identity, head: sizeHead });
     const trigger = detectTrigger(parsed.event, bot.botUserId, bot.botAuthorIds);
     if (!trigger) {
       await recordWebhook(ctx, { kind: "webhook_ignored", reason: "no_trigger" }, identity);
