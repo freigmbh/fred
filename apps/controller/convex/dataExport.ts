@@ -19,11 +19,12 @@ const exportTables = {
   developers: { pageSize: heavyPage }, // blockedReason
   sessions: false,
   budgets: { pageSize: lightPage },
-  projects: { pageSize: lightPage },
+  projects: { pageSize: heavyPage },
   projectTokens: { pageSize: heavyPage, omit: ["sealedToken"] },
+  repositoryConfigs: false,
   projectPolicies: { pageSize: lightPage },
   workers: false,
-  reviewJobs: { pageSize: heavyPage, omit: ["leaseToken"] },
+  reviewJobs: { pageSize: heavyPage, omit: ["leaseToken", "configuration"] },
   diagnosticSnapshots: { pageSize: heavyPage },
   diagnosticEvents: { pageSize: lightPage }, // eventJson is capped by the diagnosticEvent contract
   transcripts: { pageSize: lightPage, omit: ["storageId"] },
@@ -31,7 +32,7 @@ const exportTables = {
   usageEvents: { pageSize: lightPage },
   usageDaily: { pageSize: lightPage },
   usageMonthly: { pageSize: lightPage },
-  reviewOutcomes: { pageSize: lightPage },
+  reviewOutcomes: { pageSize: heavyPage },
   reviewFailures: { pageSize: heavyPage }, // a denial summary carries blockedReason
   findings: { pageSize: heavyPage },
   findingDecisions: { pageSize: heavyPage }, // reason

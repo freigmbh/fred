@@ -84,8 +84,8 @@ chore(deps): update dependencies
   re-request webhook, use the re-request action to review the same
   commit again. After a failure, remove and re-add **0 FRED**.
 - FRED sets `fred-review::findings` or `fred-review::clean`. A clean
-  review has no unresolved blocking or should-fix findings from FRED.
-  It can still contain nits.
+  review has no unresolved actionable findings from FRED.
+  It can still contain informational findings. With the default levels, blocking and should-fix are actionable and nits are informational.
 - Read the summary and inline discussions, address valid findings, and
   push your fixes. FRED supports human review; it never approves an MR.
 - Reviews enter a queue, so results may take time.

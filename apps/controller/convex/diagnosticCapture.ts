@@ -35,6 +35,7 @@ export function mergeSnapshot(previous: StoredDiagnosticSnapshot | undefined, ne
     ...next,
     ...latest,
     phase: phaseSource.phase,
+    ...(phaseSource.stageId ? { stageId: phaseSource.stageId } : {}),
     ...(phaseSource.model ? { model: phaseSource.model } : {}),
     ...(phaseSource.effort ? { effort: phaseSource.effort } : {}),
     ...(failure ? { failure } : {}),

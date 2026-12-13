@@ -70,7 +70,7 @@ export const readInstructions = (target: CheckoutFilesystem, entries: DiffCatalo
   }
   const paths = deferred.map((path) => JSON.stringify(path)).join("\n");
   const listing = Buffer.byteLength(paths) <= 16 * 1024 ? paths : "Call read_instruction without a path to list all deferred files.";
-  if (deferred.length) hints.push("Some instructions exceeded the 64 KiB prompt allowance. Both stages were asked to read them separately.");
+  if (deferred.length) hints.push("Some instructions exceeded the 64 KiB prompt allowance. All stages were asked to read them separately.");
 
   const guides = new Set<string>();
   const read = (path?: string) => Effect.gen(function* () {

@@ -1,6 +1,6 @@
+import { identifier, severityDefinition } from "./configuration";
 import { z } from "zod";
 
-// Severity of a finding. The top two post inline, nits go into the summary.
 export const severity = z.enum(["blocking", "should_fix", "nit"]);
 
 // Validator outcomes are stored before publication; pending becomes posted after acknowledgement.
@@ -20,7 +20,7 @@ export const candidate = z.object({
   file: z.string().min(1).describe("Path from the repository root."),
   line: z.number().int().positive().optional().describe("The changed line that best locates the finding, numbered in the file at the head. Omit when no changed line does."),
   oldLine: z.number().int().positive().optional().describe("For a deleted line, in place of line: its oldLine in the full patch. Omit when the full patch does not show the line."),
-  severity,
+  severity: identifier,
   title: z.string().min(1).describe("One line naming the problem."),
   body: z.string().min(1).describe("The explanation, published to the merge request author as written."),
 });
@@ -29,6 +29,7 @@ export const candidate = z.object({
 // describes it. Paths are repo-relative; line and oldLine address the new and old versions.
 export const finding = candidate.extend({
   status: findingStatus,
+  level: severityDefinition.extend({ rank: z.number().int().nonnegative() }).optional(),
   rejectReason: z.string().optional(),
   discussionId: z.string().optional(),
   disposition: disposition.optional(),

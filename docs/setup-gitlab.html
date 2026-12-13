@@ -48,8 +48,8 @@ a { color: #fff; }
 <p>FRED sets these scoped labels. Connecting creates the missing ones as project labels; an existing project or group label with the same name also works. Keep their names unchanged. The worker never creates labels.</p>
 <table>
 <tr><th>Label</th><th>Set when</th></tr>
-<tr><td><code>fred-review::clean</code></td><td>FRED has no posted, open blocking or should-fix finding.</td></tr>
-<tr><td><code>fred-review::findings</code></td><td>FRED has at least one posted, open blocking or should-fix finding.</td></tr>
+<tr><td><code>fred-review::clean</code></td><td>FRED has no posted, open actionable finding.</td></tr>
+<tr><td><code>fred-review::findings</code></td><td>FRED has at least one posted, open actionable finding.</td></tr>
 </table>
 <p>Scoped labels with the same prefix replace each other, so an MR carries one FRED label.</p>
 
@@ -58,12 +58,12 @@ a { color: #fff; }
 <li>Open the project's <strong>Settings</strong>, then <strong>Webhooks</strong>.</li>
 <li>Set the URL to the controller's site origin plus <code>/webhook/gitlab</code>. Use an address GitLab can reach over the company network. A localhost address works only when GitLab runs on that same host.</li>
 <li>Enter the existing <code>GITLAB_WEBHOOK_SECRET</code> value as the secret token. Use the same URL and secret for every project.</li>
-<li>Tick <strong>Merge request events</strong> and <strong>Comments</strong>. Comment events deliver finding commands.</li>
+<li>Tick <strong>Merge request events</strong>, <strong>Push events</strong> for all branches and <strong>Comments</strong>. Push events check <a href="reference.html#configuration">repository configuration</a> even without an MR. Comment events deliver finding commands.</li>
 <li>Enable SSL verification when the controller sits behind TLS.</li>
 <li>Save the webhook. Configure only one FRED webhook per project.</li>
 </ol>
-<p>For an existing FRED webhook, enable <strong>Comments</strong> on that webhook and save it. Do not create a second webhook. Verify command delivery with <a href="run-locally.html#verify-finding-commands">a dedicated fixture MR</a>.</p>
-<p>A project needs both the connected token and the webhook. Until the project is connected, its webhook deliveries return <code>{"ignored":true,"reason":"project not connected to FRED"}</code>.</p>
+<p>For an existing FRED webhook, enable <strong>Push events</strong> and <strong>Comments</strong> on that webhook and save it. Do not create a second webhook. Verify command delivery with <a href="run-locally.html#verify-finding-commands">a dedicated fixture MR</a>.</p>
+<p>A project needs both the connected token and the webhook. Branch pushes schedule checks that skip disconnected projects. Until the project is connected, its merge request deliveries return <code>{"ignored":true,"reason":"project not connected to FRED"}</code>.</p>
 
 <h2 id="sign-in">Let people sign in with their GitLab account</h2>
 <p>Optional, once per FRED deployment. Without it, only <code>ADMIN_SECRET</code> opens the admin UI. <a href="reference.html#sign-in">The reference</a> describes sessions and the admin role.</p>
@@ -106,7 +106,7 @@ a { color: #fff; }
 
 <h2>Optional: add review instructions to a repo</h2>
 <p>Add <code>REVIEW.md</code> for review rules and <code>AGENTS.md</code> for coding conventions. Put shared instructions at the root and folder-specific ones beside the code. If your conventions live in <code>CLAUDE.md</code>, move them to <code>AGENTS.md</code>.</p>
-<p>For a change to <code>backend/auth/login.ts</code>, both stages use files at the root, in <code>backend/</code> and in <code>backend/auth/</code>. Review rules win over conventions. Within either kind, the nearest file wins on conflicts. A review file can set the <a href="reference.html#findings">severity</a> of a specific problem and name a repo skill. Name the skill in the applicable instructions to activate it. The skill follows the same folder scope.</p>
+<p>For a change to <code>backend/auth/login.ts</code>, all stages use files at the root, in <code>backend/</code> and in <code>backend/auth/</code>. Review rules win over conventions. Within either kind, the nearest file wins on conflicts. A review file can set the <a href="reference.html#findings">severity</a> of a specific problem and name a repo skill. Name the skill in the applicable instructions to activate it. The skill follows the same folder scope.</p>
 <p>Merge the instructions into the target branch before relying on them. FRED reads instructions and skill references from the target branch tip when it starts analysis. To apply changed criteria to an already reviewed commit, remove and re-add <strong>0 FRED</strong>. Expand <strong>Applicable instructions</strong> in the review summary to see the commit and files. See <a href="reference.html#instructions">review instructions</a> for limits and missing files.</p>
 </main>
 </body>

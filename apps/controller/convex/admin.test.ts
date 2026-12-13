@@ -344,7 +344,7 @@ const findingsResult = { findings: [{ file: "src/a.ts", line: 3, severity: "bloc
 const dropped = { file: "src/b.ts", severity: "should_fix", title: "dropped", body: "evidence", rejectReason: "not confirmed" } as const;
 const mixedResult = { ...findingsResult, findings: [...findingsResult.findings, { ...dropped, status: "rejected" }, { ...dropped, status: "duplicate" }] } satisfies ReviewResult;
 
-it("counts a review as clean only when it posted no finding, whatever its label says", async () => {
+it("counts an informational review as clean when the published label is clean", async () => {
   const t = await setup();
   await t.mutation(internal.enqueue.enqueue, { ...trigger, ...delivery() });
   const { lease } = await next(t);
@@ -359,7 +359,7 @@ it("counts a review as clean only when it posted no finding, whatever its label 
   await t.mutation(api.jobs.ackPublication, { ...lease, effectKey: "label" });
   await t.mutation(api.jobs.complete, lease);
   const { outcomes } = await t.query(api.admin.overview, admin);
-  expect(outcomes[0]).toMatchObject({ provider: "fred", done: 1, clean: 0, findings: { nit: 1 } });
+  expect(outcomes[0]).toMatchObject({ provider: "fred", done: 1, clean: 1, findings: { nit: 1 } });
 });
 
 // Saves mixedResult for a claimed job, acknowledges its effects, and completes it.

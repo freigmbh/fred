@@ -7,7 +7,9 @@ import { adminAuth, requireAdmin, requireAdminAction } from "./adminAuth";
 import { validatePipeline } from "./adminModels";
 import { gitlabWebUrl } from "./gitlabConfig";
 import { checkToken, ensureLabels, inspectProjectToken, reviewLabels, setBotAvatar } from "./gitlabTokens";
-import { stageModels } from "./schema";
+import { defaultYaml } from "@fred/contracts/yaml";
+import { configStatus } from "./repositoryConfig";
+import { modelAccess, stageModels } from "./schema";
 import { sealToken } from "./tokenVault";
 
 // Token metadata the dashboard shows.
@@ -18,15 +20,19 @@ function tokenSummary(row: Doc<"projectTokens">) {
   };
 }
 
-async function projectRow(ctx: QueryCtx, project: Doc<"projects">) {
-  const [token, latest] = await Promise.all([
+async function projectRow(ctx: QueryCtx, project: Doc<"projects">, catalog: Doc<"modelCatalog"> | null) {
+  const [token, configs, latest] = await Promise.all([
     ctx.db.query("projectTokens").withIndex("by_project", (q) => q.eq("projectId", project._id)).unique(),
+    ctx.db.query("repositoryConfigs").withIndex("by_project", (q) => q.eq("projectId", project._id)).order("desc").take(11),
     ctx.db.query("reviewJobs").withIndex("by_project", (q) => q.eq("projectId", project._id)).order("desc").first(),
   ]);
   return {
     projectId: project._id, gitlabProjectId: project.gitlabProjectId, path: project.path,
     stageModels: project.stageModels ?? null, pipelineRevision: project.pipelineRevision ?? 0, collectTranscripts: project.collectTranscripts ?? false,
     sizeLabels: project.sizeLabels ?? false,
+    modelAccess: project.modelAccess ?? "defaults" as const,
+    moreConfigurations: configs.length > 10,
+    configurations: project.stageModels ? configs.slice(0, 10).map((row) => configStatus(row, project, catalog)) : [],
     token: token ? tokenSummary(token) : null, lastReviewAt: latest?._creationTime ?? null,
   };
 }
@@ -37,13 +43,11 @@ export const projects = query({
   args: adminAuth,
   handler: async (ctx, args) => {
     await requireAdmin(ctx, args.credential);
-    const [rows, catalog] = await Promise.all([
-      ctx.db.query("projects").collect().then((all) => Promise.all(all.map((project) => projectRow(ctx, project)))),
-      ctx.db.query("modelCatalog").unique(),
-    ]);
+    const catalog = await ctx.db.query("modelCatalog").unique();
+    const rows = await Promise.all((await ctx.db.query("projects").collect()).map((project) => projectRow(ctx, project, catalog)));
     rows.sort((a, b) => Number(b.token !== null) - Number(a.token !== null) || a.path.localeCompare(b.path));
     return {
-      now: Date.now(), gitlabUrl: gitlabWebUrl(),
+      defaultYaml: defaultYaml(), now: Date.now(), gitlabUrl: gitlabWebUrl(),
       catalog: catalog?.models ?? [], fetchedAt: catalog?.fetchedAt ?? null, defaultPipeline: defaultStageModels, projects: rows,
     };
   },
@@ -99,15 +103,19 @@ export const checkProject = action({
 // Replaces a project's pipeline and returns it with the new revision. Throws `pipeline_changed` when `expectedRevision` is stale
 // and rejects a pipeline the catalog does not support.
 export const savePipeline = mutation({
-  args: { ...adminAuth, projectId: v.id("projects"), stageModels, expectedRevision: v.number() },
+  args: { ...adminAuth, projectId: v.id("projects"), stageModels, modelAccess: v.optional(modelAccess), expectedRevision: v.number() },
   handler: async (ctx, args) => {
     await requireAdmin(ctx, args.credential);
     const project = await ctx.db.get(args.projectId);
     if (!project) throw new ConvexError("project_not_found");
     const revision = project.pipelineRevision ?? 0;
     if (args.expectedRevision !== revision) throw new ConvexError("pipeline_changed");
-    const pipeline = validatePipeline(args.stageModels, await ctx.db.query("modelCatalog").unique());
-    await ctx.db.patch(project._id, { stageModels: pipeline, pipelineRevision: revision + 1 });
+    const catalog = await ctx.db.query("modelCatalog").unique();
+    const pipeline = validatePipeline(args.stageModels, catalog);
+    if (Array.isArray(args.modelAccess)) {
+      for (const pair of args.modelAccess) validatePipeline({ detect: pair, validate: pair }, catalog);
+    }
+    await ctx.db.patch(project._id, { stageModels: pipeline, ...(args.modelAccess && { modelAccess: args.modelAccess }), pipelineRevision: revision + 1 });
     return { stageModels: pipeline, revision: revision + 1 };
   },
 });
@@ -119,5 +127,32 @@ export const disconnectProject = mutation({
     await requireAdmin(ctx, args.credential);
     const row = await ctx.db.query("projectTokens").withIndex("by_project", (q) => q.eq("projectId", args.projectId)).unique();
     if (row) await ctx.db.delete(row._id);
+  },
+});
+
+export const projectSeverities = query({
+  args: { ...adminAuth, projectId: v.id("projects") },
+  handler: async (ctx, { credential, projectId }) => {
+    await requireAdmin(ctx, credential);
+    const jobs = await ctx.db.query("reviewJobs").withIndex("by_project_status_completed", (q) =>
+      q.eq("projectId", projectId).eq("status", "done")).order("desc").take(10);
+    const counts = { blocking: 0, should_fix: 0, nit: 0 };
+    const custom = new Map<string, NonNullable<Doc<"reviewOutcomes">["findings"]["custom"]>[number]>();
+    let reviews = 0;
+    for (const job of jobs) {
+      const row = await ctx.db.query("reviewOutcomes").withIndex("by_job", (q) => q.eq("jobId", job._id)).unique();
+      if (!row) continue;
+      reviews++;
+      counts.blocking += row.findings.blocking;
+      counts.should_fix += row.findings.should_fix;
+      counts.nit += row.findings.nit;
+      for (const item of row.findings.custom ?? []) {
+        const key = JSON.stringify([item.id, item.name, item.actionable]);
+        const prior = custom.get(key);
+        if (prior) prior.count += item.count;
+        else custom.set(key, { ...item });
+      }
+    }
+    return { reviews, counts: { ...counts, custom: [...custom.values()].sort((a, b) => a.rank - b.rank) } };
   },
 });

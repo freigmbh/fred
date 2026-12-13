@@ -6,6 +6,7 @@ import type { QueryCtx } from "./_generated/server";
 export const noteKeys = {
   // The denial of a job at claim.
   jobDenial: (jobId: Id<"reviewJobs">) => jobId,
+  jobSkipFallback: (jobId: Id<"reviewJobs">) => `${jobId}:fallback`,
   jobRetry: (jobId: Id<"reviewJobs">) => `${jobId}:retry`,
   // One failure comment per failed lease generation of a job.
   jobFailure: (jobId: Id<"reviewJobs">, leaseGeneration: number) => `${jobId}:failure:${leaseGeneration}`,

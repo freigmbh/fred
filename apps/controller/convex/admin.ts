@@ -1,4 +1,4 @@
-import { denialGate, finishedStatuses, retiredProviders, type DenialGate } from "@fred/contracts";
+import { readConfiguration, denialGate, finishedStatuses, retiredProviders, type DenialGate } from "@fred/contracts";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import { query, type QueryCtx } from "./_generated/server";
@@ -10,7 +10,7 @@ import { endedAt, jobsWithStatus } from "./jobLifecycle";
 import { dayOf, daysOfMonth, monthOf, workingDays } from "./month";
 import { noteKeys } from "./noteKeys";
 import { budgetBalance } from "./policy";
-import { findingCounts, postedNothing, savedResult, verdictOf } from "./reviewOutcomes";
+import { categories, findingCounts, savedResult, verdictOf } from "./reviewOutcomes";
 import { failureKind, provider as providerArg } from "./schema";
 import { loadSettings, maintenanceMode } from "./settings";
 import { type Amounts, sumAmounts, usdOf } from "./usageRollups";
@@ -18,12 +18,25 @@ import { literals } from "./validators";
 
 export { access, setAdmin } from "./adminAccess";
 export { exportManifest, exportPage } from "./dataExport";
-export { checkProject, connectProject, disconnectProject, modelNames, projects, savePipeline } from "./adminProjects";
+export { checkProject, connectProject, disconnectProject, modelNames, projects, projectSeverities, savePipeline } from "./adminProjects";
 export { refreshModels } from "./openrouterCatalog";
 export { setSizeLabels } from "./sizeLabels";
 export { downloadTranscript, setTranscriptCollection } from "./transcripts";
 
 type Job = Doc<"reviewJobs">;
+function pipelineDetails(job: Job, stageId?: string, usage: Doc<"usageEvents">[] = []) {
+  if (!job.configuration) return { pipeline: null, configuration: null, stageId: stageId ?? null };
+  const { active, requestedSha, warning, branch, fallback } = readConfiguration(job.configuration);
+  const pipeline = active.stages.map(({ id, type, model, effort }) => ({ id, type, model, effort }));
+  if (stageId === "fred-reassess" || job.usageConfirmedStages?.includes("fred-reassess") || usage.some((row) => row.stageId === "fred-reassess")) {
+    pipeline.push({ id: "fred-reassess", type: "validate", ...active.reassessment });
+  }
+  return {
+    pipeline, stageId: stageId ?? null,
+    configuration: { branch, requestedSha, fallback: fallback ?? null, activeSha: active.sha, warning: warning ?? null, language: active.review.language },
+  };
+}
+
 type Daily = Doc<"usageDaily">;
 type Provider = Job["provider"];
 
@@ -53,16 +66,20 @@ function latencyOf(rows: Outcome[]) {
 function outcomesFor(provider: Provider, rows: Outcome[]) {
   const own = rows.filter((row) => row.provider === provider);
   const findings = { blocking: 0, should_fix: 0, nit: 0 };
+  const totals = { actionable: 0, informational: 0 };
   let validatorRejected = 0;
   for (const row of own) {
+    const count = categories(row.findings);
+    totals.actionable += count.actionable;
+    totals.informational += count.informational;
     findings.blocking += row.findings.blocking;
     findings.should_fix += row.findings.should_fix;
     findings.nit += row.findings.nit;
     validatorRejected += row.validatorRejected;
   }
   return {
-    provider, done: own.length, clean: own.filter(postedNothing).length, findings,
-    findingsTotal: findings.blocking + findings.should_fix + findings.nit + validatorRejected, validatorRejected, latency: latencyOf(own),
+    provider, done: own.length, clean: own.filter((row) => row.clean).length, findings,
+    ...totals, findingsTotal: totals.actionable + totals.informational + validatorRejected, validatorRejected, latency: latencyOf(own),
   };
 }
 
@@ -138,7 +155,7 @@ async function failureDetail(ctx: QueryCtx, failure: Doc<"reviewFailures">, job:
     headSha: job.headSha, status: job.status, workerId: failure.leaseGeneration === job.leaseGeneration ? job.workerId ?? null : null, leaseGeneration: failure.leaseGeneration ?? null,
     usageIncomplete: job.usageIncomplete ?? false, usageConfirmedStages: job.usageConfirmedStages ?? [],
     phase: snapshot?.phase ?? null, model: snapshot?.model ?? null, effort: snapshot?.effort ?? null, failure: snapshot?.failure ?? null,
-    stageModels: job.stageModels ?? null,
+    stageModels: job.stageModels ?? null, ...pipelineDetails(job, snapshot?.stageId),
     noteStatus: note?.status ?? null,
   };
 }
@@ -176,8 +193,8 @@ export const failures = query({
 
 // Findings the saved result will post or has posted, by severity.
 async function publishedFindings(ctx: QueryCtx, job: Job) {
-  const { blocking, should_fix, nit } = await findingCounts(ctx, job._id);
-  return { blocking, should_fix, nit };
+  const { blocking, should_fix, nit, custom } = await findingCounts(ctx, job._id);
+  return { blocking, should_fix, nit, ...(custom && { custom }) };
 }
 
 async function queueRow(ctx: QueryCtx, job: Job) {
@@ -193,7 +210,7 @@ async function queueRow(ctx: QueryCtx, job: Job) {
     retryAt: job.retryAt ?? null, createdAt: job._creationTime, claimedAt: job.claimedAt ?? null,
     workerId: job.workerId ?? null, leaseGeneration: job.leaseGeneration ?? 0, leaseExpiresAt: job.leaseExpiresAt ?? null,
     phase: snapshot?.phase ?? null, lastActivityAt: snapshot?.lastActivityAt ?? null, model: snapshot?.model ?? null,
-    stageModels: job.stageModels ?? null,
+    stageModels: job.stageModels ?? null, ...pipelineDetails(job, snapshot?.stageId),
     publication: { acknowledged: job.publicationAcks?.length ?? 0, total: savedResult(job)?.effects.length ?? null },
     findings, costUsd,
   };
@@ -217,9 +234,14 @@ type FinishedStatus = (typeof finishedStatuses)[number];
 const reviewPageLimit = 100;
 
 // Every model that touched a job: the stage selections fixed at enqueue and the models the ledger reports, without alias prefixes.
-function modelsOf(job: Job, usage: Doc<"usageEvents">[]) {
-  const selections = job.stageModels ? [job.stageModels.detect, job.stageModels.validate] : [];
-  return [...new Set([...selections, ...usage].map(modelIdOf))];
+async function reviewPipeline(ctx: QueryCtx, job: Job, usage: Doc<"usageEvents">[]) {
+  let details = pipelineDetails(job, undefined, usage);
+  if (job.usageIncomplete && details.pipeline?.every((stage) => stage.type === "detect")) {
+    const snapshot = await jobSnapshot(ctx, job);
+    if (snapshot?.stageId === "fred-reassess") details = pipelineDetails(job, snapshot.stageId, usage);
+  }
+  const selections = details.pipeline ?? Object.values(job.stageModels ?? {});
+  return { ...details, models: [...new Set([...selections, ...usage].map(modelIdOf))] };
 }
 
 // Both newest-first reads of one finished status ended at or after `since` and, when `until` is given, at or before it.
@@ -241,14 +263,14 @@ async function finishedJobs(ctx: QueryCtx, status: FinishedStatus, since: number
   return { jobs: [...completed, ...uncompleted], cut: cuts.length ? Math.max(...cuts) : null };
 }
 
-async function reviewRow(ctx: QueryCtx, job: Job, usage: Doc<"usageEvents">[], models: string[]) {
+async function reviewRow(ctx: QueryCtx, job: Job, usage: Doc<"usageEvents">[], pipeline: Awaited<ReturnType<typeof reviewPipeline>>) {
   const [project, developer, findings] = await Promise.all([ctx.db.get(job.projectId), ctx.db.get(job.developerId), findingCounts(ctx, job._id)]);
   return {
     jobId: job._id, status: job.status, provider: job.provider, mrIid: job.mrIid, headSha: job.headSha, previousReviewedSha: job.previousReviewedSha ?? null,
     project: project ? { path: project.path } : null,
     developer: developerSummary(developer),
     triggeredBy: job.triggeredBy, createdAt: job._creationTime, claimedAt: job.claimedAt ?? null, endedAt: endedAt(job),
-    stageModels: job.stageModels ?? null, models,
+    stageModels: job.stageModels ?? null, ...pipeline,
     verdict: verdictOf(job), findings,
     failureReason: job.failureReason ?? null, reason: job.denialReason ?? null,
     costUsd: usage.reduce((sum, row) => sum + row.costUsd, 0), usageIncomplete: job.usageIncomplete ?? false,
@@ -278,17 +300,17 @@ export const reviews = query({
       .sort((a, b) => endedAt(b) - endedAt(a));
     const withUsage = await Promise.all(scanned.map(async (job) => {
       const usage = await ctx.db.query("usageEvents").withIndex("by_job", (q) => q.eq("jobId", job._id)).collect();
-      return { job, usage, models: modelsOf(job, usage) };
+      return { job, usage, pipeline: await reviewPipeline(ctx, job, usage) };
     }));
     const wanted = new Set(args.models ?? []);
-    const matching = wanted.size ? withUsage.filter((entry) => entry.models.some((model) => wanted.has(model))) : withUsage;
+    const matching = wanted.size ? withUsage.filter((entry) => entry.pipeline.models.some((model) => wanted.has(model))) : withUsage;
     const page = matching.slice(0, limit);
     const last = page.at(-1);
     const nextUntil = matching.length > limit && last ? endedAt(last.job) : cut;
-    const rows = await Promise.all(page.map(({ job, usage, models }) => reviewRow(ctx, job, usage, models)));
+    const rows = await Promise.all(page.map(({ job, usage, pipeline }) => reviewRow(ctx, job, usage, pipeline)));
     return {
       now: Date.now(), gitlabUrl: gitlabWebUrl(), rows,
-      models: [...new Set(withUsage.flatMap((entry) => entry.models))].sort(),
+      models: [...new Set(withUsage.flatMap((entry) => entry.pipeline.models))].sort(),
       hasMore: nextUntil !== null, nextUntil,
     };
   },
@@ -315,8 +337,11 @@ export const reviewStats = query({
     const costMicroUsd = [...outcomes, ...others].reduce((sum, row) => sum + (row.costMicroUsd ?? 0), 0);
     return {
       reviews: outcomes.length + others.length, done: outcomes.length, failed: others.filter((job) => job.status === "failed").length,
-      clean: outcomes.filter(postedNothing).length,
-      findings: outcomes.reduce((sum, row) => sum + row.findings.blocking + row.findings.should_fix + row.findings.nit, 0),
+      clean: outcomes.filter((row) => row.clean).length,
+      findings: outcomes.reduce((sum, row) => {
+        const { actionable, informational } = categories(row.findings);
+        return sum + actionable + informational;
+      }, 0),
       runP50Ms: latencyOf(outcomes).runP50Ms,
       costUsd: usdOf(costMicroUsd),
     };
@@ -343,13 +368,14 @@ export const review = query({
     return {
       // The job's own facts, so a page that opens a job without its Reviews row, such as Overview, shows the same ones.
       job: {
+        ...pipelineDetails(job, snapshot?.stageId, usage), legacyFallback: job.legacyFallback ?? null,
         status: job.status, headSha: job.headSha, previousReviewedSha: job.previousReviewedSha ?? null, triggeredBy: job.triggeredBy,
         createdAt: job._creationTime, claimedAt: job.claimedAt ?? null, workerId: job.workerId ?? null, leaseGeneration: job.leaseGeneration ?? 0,
         fredVersion: job.fredVersion ?? null, usageIncomplete: job.usageIncomplete ?? false,
       },
       summary: summary?.kind === "summary" ? summary.body : null,
-      findings: findings.map(({ _id, severity, status, file, line, oldLine, title, body, rejectReason, disposition }) =>
-        ({ _id, severity, status, file, line: line ?? null, oldLine: oldLine ?? null, title, body, rejectReason: rejectReason ?? null, disposition: disposition ?? null })),
+      findings: findings.map(({ _id, severity, level, status, file, line, oldLine, title, body, rejectReason, disposition }) =>
+        ({ _id, severity, level: level ? { name: level.name, actionable: level.actionable } : null, status, file, line: line ?? null, oldLine: oldLine ?? null, title, body, rejectReason: rejectReason ?? null, disposition: disposition ?? null })),
       usage: usage.map((row) => ({ stage: row.stage, stageId: row.stageId ?? row.stage, model: modelIdOf(row), inputTokens: row.inputTokens, cachedInputTokens: row.cachedInputTokens,
         outputTokens: row.outputTokens, costUsd: row.costUsd, incomplete: row.incomplete ?? false })),
       usageIncompleteReason: job.usageIncompleteReason ?? null, usageConfirmedStages: job.usageConfirmedStages ?? [],
@@ -358,8 +384,8 @@ export const review = query({
       runMs: job.claimedAt !== undefined && job.completedAt !== undefined ? job.completedAt - job.claimedAt : null,
       publication: { acknowledged: job.publicationAcks?.length ?? 0, total: result?.effects.length ?? null },
       collectTranscripts: job.collectTranscripts ?? false,
-      transcripts: transcripts.map(({ _id, stage, leaseGeneration, outcome, model, effort, bytes, turns, toolCalls, durationMs, recordedAt, storageId, omitted }) =>
-        ({ _id, stage, leaseGeneration, outcome, model, effort, bytes, turns, toolCalls, durationMs, recordedAt, available: storageId !== undefined, omitted: omitted ?? null })),
+      transcripts: transcripts.map(({ _id, stage, stageId, leaseGeneration, outcome, model, effort, bytes, turns, toolCalls, durationMs, recordedAt, storageId, omitted }) =>
+        ({ _id, stage, stageId: stageId ?? stage, leaseGeneration, outcome, model, effort, bytes, turns, toolCalls, durationMs, recordedAt, available: storageId !== undefined, omitted: omitted ?? null })),
     };
   },
 });

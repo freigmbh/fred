@@ -1,6 +1,6 @@
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import { uiVersionJson } from './release.mjs';
 
 const bundlesOnly = process.argv.includes('--bundles');
@@ -16,6 +16,9 @@ await build({
 });
 execFileSync(process.execPath, ['--check', 'apps/worker/dist/main.mjs'], { stdio: 'inherit' });
 execFileSync('pnpm', ['--filter', '@fred/ui', 'build'], { stdio: 'inherit' });
+execFileSync('pnpm', ['--filter', '@fred/cli', 'build'], { stdio: 'inherit' });
+const archive = execFileSync('npm', ['pack', '--silent', '--offline', './packages/cli/dist', '--pack-destination', 'apps/ui/dist'], { encoding: 'utf8' }).trim();
+renameSync(`apps/ui/dist/${archive}`, 'apps/ui/dist/fred-cli.tgz');
 if (versionJson) writeFileSync('apps/ui/dist/version.json', versionJson);
 if (bundlesOnly) {
   console.log('Built worker bundle and admin UI.');

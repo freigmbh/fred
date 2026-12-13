@@ -6,10 +6,10 @@ import { ExpandableRow, useOneOpenRow } from "@/components/expandable-row";
 import { MoreRow, Page, PageLoading, PageTitle, Section, Tile, Tiles } from "@/components/group";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Empty, Loading, MrCell, MrLink, OwnerName, PhoneRow, ProjectPath, SeveritySplit, ProviderMark, retryStep, SectionLabel, Status, WhyItStopped } from "@/components/marks";
+import { Empty, Loading, MrCell, MrLink, OwnerName, PhoneRow, ProjectPath, ProviderMark, retryStep, SectionLabel, Status, WhyItStopped } from "@/components/marks";
 import { useAdminQuery } from "@/lib/admin";
 import { api, providerLabel, type FailureKind, type Failures, type Overview as OverviewData, type Queue, type Spend } from "@/lib/api";
-import { failureKindLabel, failureKindTone, failureLine, findingsText, mrLabel, reasonText, type Tone } from "@/lib/display";
+import { failureKindLabel, failureKindTone, failureLine, mrLabel, reasonText, type Tone } from "@/lib/display";
 import { ago, day, duration, monthName, percent, sentenceStart, shiftMonth, time, usd, usdWhole } from "@/lib/format";
 import { queueWarning } from "@/lib/queue";
 import { useWindowStart } from "@/lib/time";
@@ -162,7 +162,8 @@ function MonthSection({ overview, spend }: { overview: OverviewData; spend: Spen
   );
 }
 
-const posted = (row: Outcome) => row.findings.blocking + row.findings.should_fix + row.findings.nit;
+const categoryText = (row: Outcome) => `${row.actionable} actionable, ${row.informational} informational`;
+const posted = (row: Outcome) => row.actionable + row.informational;
 
 // Below this many candidates a rejection rate is noise, so the tile shows the counts instead of a percentage.
 const smallBase = 20;
@@ -170,8 +171,8 @@ const smallBase = 20;
 function MonthTiles({ row }: { row: Outcome }) {
   return (
     <Tiles>
-      <Tile label="Reviews completed" value={row.done} sub={`${row.clean} without findings (${percent(row.clean, row.done)})`} />
-      <Tile label="Findings posted" value={posted(row)} sub={<SeveritySplit counts={row.findings} />} />
+      <Tile label="Reviews completed" value={row.done} sub={`${row.clean} without actionable findings (${percent(row.clean, row.done)})`} />
+      <Tile label="Findings posted" value={posted(row)} sub={categoryText(row)} />
       {row.findingsTotal < smallBase
         ? <Tile label="Findings rejected" value={`${row.validatorRejected} of ${row.findingsTotal}`} sub="candidates, by validation" />
         : <Tile label="Findings rejected" value={percent(row.validatorRejected, row.findingsTotal)} sub={`${row.validatorRejected} of ${row.findingsTotal} candidates, by validation`} />}
@@ -191,7 +192,7 @@ function MonthTable({ bots }: { bots: Outcome[] }) {
           <TableHead colSpan={3} className="text-center">Latency</TableHead>
         </TableRow>
         <TableRow>
-          <TableHead className="text-right">Completed</TableHead><TableHead className="text-right">No findings</TableHead>
+          <TableHead className="text-right">Completed</TableHead><TableHead className="text-right">No actionable findings</TableHead>
           <TableHead className="text-right">Findings posted</TableHead><TableHead className="text-right">Findings rejected</TableHead>
           <TableHead className="text-right">Median wait</TableHead><TableHead className="text-right">Median run time</TableHead><TableHead className="text-right">Longest</TableHead>
         </TableRow>
@@ -202,7 +203,7 @@ function MonthTable({ bots }: { bots: Outcome[] }) {
             <TableCell><ProviderMark provider={row.provider} /></TableCell>
             <TableCell className="text-right tabular-nums">{row.done}</TableCell>
             <TableCell className="text-right tabular-nums">{percent(row.clean, row.done)}</TableCell>
-            <TableCell className="text-right tabular-nums" title={findingsText(row.findings)}>{posted(row)}</TableCell>
+            <TableCell className="text-right tabular-nums" title={categoryText(row)}>{posted(row)}</TableCell>
             <TableCell className="text-right tabular-nums">{percent(row.validatorRejected, row.findingsTotal)}</TableCell>
             <TableCell className="text-right tabular-nums">{duration(row.latency.claimP50Ms)}</TableCell>
             <TableCell className="text-right tabular-nums">{duration(row.latency.runP50Ms)}</TableCell>
@@ -275,7 +276,7 @@ function FailedJob({ jobId, developer, projectUrl, stageModels, stoppedIn, stopR
   if (!review) return <Loading className="py-2" />;
   return (
     <>
-      <Stages usage={review.usage} stageModels={stageModels} done={false} stoppedIn={stoppedIn} stopReason={stopReason} publication={review.publication} runMs={review.runMs} />
+      <Stages job={review.job} usage={review.usage} stageModels={stageModels} done={false} stoppedIn={stoppedIn} stopReason={stopReason} publication={review.publication} runMs={review.runMs} />
       <JobFacts jobId={jobId} developer={developer} projectUrl={projectUrl} detail={review} open />
     </>
   );

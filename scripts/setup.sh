@@ -265,7 +265,7 @@ step 'For each project: Settings > Access tokens. Create a token named 0 FRED wi
 step 'Paste it on the admin UI Projects page and choose the review pipeline.'
 note 'FRED checks the token with GitLab, finds its project, and creates missing fred-review::clean and fred-review::findings labels.'
 say "Webhook URL: ${SETUP_SITE_URL%/}/webhook/gitlab"
-step 'For each project: Settings > Webhooks. Select Merge request events and Comments and enter this URL and the webhook secret.'
+step 'For each project: Settings > Webhooks. Select Merge request events, Push events for all branches and Comments and enter this URL and the webhook secret.'
 if confirm 'Show the webhook secret once so you can copy it into GitLab?'; then printf '\n%s\n\n' "$GITLAB_WEBHOOK_SECRET"; pause 'Press Enter after copying. The next stage clears the screen.'; fi
 note 'GitLab must reach that URL over the company network. A localhost URL will not work from a different host.'
 note 'Reviews need the connected token and the webhook. Private-fork MRs are reviewed only when the token can read the source project.'

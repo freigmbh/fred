@@ -15,7 +15,8 @@ const activityRefreshMs = 60_000;
 const activityKinds = new Set<DiagnosticEvent["kind"]>(["provider_activity", "tool_started", "tool_completed", "api_response"]);
 const journalOnlyKinds = new Set<DiagnosticEvent["kind"]>(["tool_started", "tool_completed"]);
 
-const selectionOf = (source: Pick<DiagnosticSnapshot, "model" | "effort">) => ({
+const selectionOf = (source: Pick<DiagnosticSnapshot, "model" | "effort" | "stageId">) => ({
+  ...(source.stageId ? { stageId: source.stageId } : {}),
   ...(source.model ? { model: source.model } : {}), ...(source.effort ? { effort: source.effort } : {}),
 });
 

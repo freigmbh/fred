@@ -1,10 +1,10 @@
 import { z } from "zod";
-import { candidate } from "./finding";
+import { candidate, severity } from "./finding";
 import { validatorDecision } from "./findingLifecycle";
 
 // Stage 1 output: everything the detector wants a second opinion on.
 export const stage1Output = z.object({
-  candidates: z.array(candidate),
+  candidates: z.array(candidate.extend({ severity })),
 });
 
 // Stage 2 verdict per candidate, indexed by position in the stage 1 list.

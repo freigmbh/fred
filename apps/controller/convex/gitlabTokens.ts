@@ -6,8 +6,8 @@ import { gitlabRest } from "./gitlabRest";
 
 // The scoped labels FRED sets on reviewed MRs.
 export const reviewLabels = [
-  { name: labelNames.clean, color: "#2e7d32", description: "FRED has no open blocking or should-fix finding on this MR." },
-  { name: labelNames.findings, color: "#8e1b3a", description: "FRED has at least one open blocking or should-fix finding on this MR." },
+  { name: labelNames.clean, color: "#2e7d32", description: "FRED has no open actionable finding on this MR." },
+  { name: labelNames.findings, color: "#8e1b3a", description: "FRED has at least one open actionable finding on this MR." },
 ];
 
 const developerAccess = 30;

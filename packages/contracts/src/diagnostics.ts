@@ -58,6 +58,7 @@ export const diagnosticEvent = z.object({
   httpStatus: z.number().int().min(100).max(599).optional(),
   failure: diagnosticFailure.optional(),
   release: z.string().regex(/^[a-f0-9]{40}$/).optional(),
+  stageId: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,127}$/).optional(),
   model: z.string().regex(/^[A-Za-z0-9~._:/-]{1,200}$/).optional(),
   effort: modelEffort.optional(),
 }).strict();
@@ -68,6 +69,7 @@ export const diagnosticSnapshot = z.object({
   at: z.number().int().nonnegative(),
   lastActivityAt: z.number().int().nonnegative().optional(),
   release: diagnosticEvent.shape.release,
+  stageId: diagnosticEvent.shape.stageId,
   model: diagnosticEvent.shape.model,
   effort: diagnosticEvent.shape.effort,
   failure: diagnosticFailure.optional(),

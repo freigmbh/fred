@@ -1,3 +1,4 @@
+import { readConfiguration } from "@fred/contracts";
 import { randomUUID } from "node:crypto";
 import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
@@ -47,7 +48,7 @@ async function enqueue(mrIid: number, deliveryKey = randomUUID()) {
   const response = await fetch(`${site}/webhook/gitlab`, {
     method: "POST", headers: { "Content-Type": "application/json", "X-Gitlab-Token": "e2e-hook", "Idempotency-Key": deliveryKey },
     body: JSON.stringify({ object_kind: "merge_request", user: { id: 2, username: "fixture" }, project: { id: 1, path_with_namespace: "fixtures/example" },
-      object_attributes: { iid: mrIid, author_id: 2, action: "update", last_commit: { id: headSha } },
+      object_attributes: { iid: mrIid, author_id: 2, target_branch: "main", action: "update", last_commit: { id: headSha } },
       changes: { reviewers: { previous: [], current: [bot] } }, reviewers: [bot] }),
   });
   expect(response.status).toBe(200);
@@ -93,6 +94,7 @@ it("runs reviews of four MRs concurrently while usage, diagnostics, heartbeats a
       Layer.succeed(WorkerConfig, config), Layer.succeed(Controller, service), Layer.succeed(ReviewProvider, provider)))));
     yield* Deferred.await(allStarted);
     expect(claimed).toHaveLength(4);
+    expect(claimed.every((job) => job.configuration && readConfiguration(job.configuration).active.sha === "b".repeat(40))).toBe(true);
     expect(new Set(claimed.map((job) => job.mrIid)).size).toBe(4);
     expect(claimed.every((job) => job.provider === "fred" && job.gitlabToken === projectToken && job.gitlabBotUserId === "901")).toBe(true);
     yield* Deferred.succeed(release, undefined);

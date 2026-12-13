@@ -20,24 +20,30 @@ export function verdictOf(job: Job) {
 // Findings of one review by severity, with validator rejects and duplicates apart since they never reach GitLab. Outcome
 // rows, the queue, the Reviews table, and the Reviews totals all count with it.
 export async function findingCounts(ctx: Pick<QueryCtx, "db">, jobId: Id<"reviewJobs">) {
+  const custom = new Map<string, NonNullable<Doc<"reviewOutcomes">["findings"]["custom"]>[number]>();
   const counts = { blocking: 0, should_fix: 0, nit: 0, rejected: 0, duplicate: 0 };
   for (const finding of await ctx.db.query("findings").withIndex("by_job", (q) => q.eq("jobId", jobId)).collect()) {
     if (finding.status === "rejected" || finding.status === "duplicate") counts[finding.status]++;
-    else counts[finding.severity]++;
+    else if (finding.level) {
+      const { id, name, actionable, rank } = finding.level;
+      custom.set(id, { id, name, actionable, rank, count: (custom.get(id)?.count ?? 0) + 1 });
+    } else if (finding.severity === "blocking" || finding.severity === "should_fix" || finding.severity === "nit") counts[finding.severity]++;
+    else throw new Error("Missing historical severity definition");
   }
-  return counts;
+  return { ...counts, ...(custom.size > 0 && { custom: [...custom.values()].sort((a, b) => a.rank - b.rank) }) };
 }
 
 // The finding fields of a job's reviewOutcomes row: accepted findings by severity and validator rejects. Duplicates count in neither.
 export async function outcomeFindings(ctx: Pick<QueryCtx, "db">, jobId: Id<"reviewJobs">) {
-  const { blocking, should_fix, nit, rejected } = await findingCounts(ctx, jobId);
-  return { findings: { blocking, should_fix, nit }, validatorRejected: rejected };
+  const { blocking, should_fix, nit, rejected, custom } = await findingCounts(ctx, jobId);
+  return { findings: { blocking, should_fix, nit, ...(custom && { custom }) }, validatorRejected: rejected };
 }
 
-// Whether a done review posted no finding, which is what the admin UI counts as clean. The stored `clean` keeps the
-// published label, which also reads clean when only nits were posted.
-export const postedNothing = (row: { findings: { blocking: number; should_fix: number; nit: number } }) =>
-  row.findings.blocking + row.findings.should_fix + row.findings.nit === 0;
+export function categories(findings: Doc<"reviewOutcomes">["findings"]) {
+  const totals = { actionable: findings.blocking + findings.should_fix, informational: findings.nit };
+  for (const item of findings.custom ?? []) totals[item.actionable ? "actionable" : "informational"] += item.count;
+  return totals;
+}
 
 // Inserts the reviewOutcomes row of a job completed at `completedAt`. Called once per job, by jobs.complete and the backfill,
 // which skips jobs that have a row.

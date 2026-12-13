@@ -1,5 +1,5 @@
 import { denialGate as denialGates, disposition as dispositions, findingStatus as findingStatuses, jobStatus as jobStatuses,
-  provider as providers, severity as severities, stage as stages } from "@fred/contracts";
+  provider as providers, stage as stages } from "@fred/contracts";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 import { literals } from "./validators";
@@ -35,7 +35,7 @@ const denialGate = literals(denialGates.options);
 
 export const failureKind = v.union(v.literal("failed"), v.literal("denied"), v.literal("note_failed"));
 
-const severity = literals(severities.options);
+export const modelAccess = v.union(v.literal("all"), v.literal("defaults"), v.array(modelSelection));
 const disposition = literals(dispositions.options);
 const findingStatus = literals(findingStatuses.options);
 
@@ -43,7 +43,11 @@ const findingFields = {
   file: v.string(),
   line: v.optional(v.number()),
   oldLine: v.optional(v.number()),
-  severity,
+  severity: v.string(),
+  level: v.optional(v.object({
+    id: v.string(), name: v.string(), description: v.string(), actionable: v.boolean(),
+    inline: v.boolean(), collapsed: v.boolean(), rank: v.number(),
+  })),
   title: v.string(),
   body: v.string(),
   status: findingStatus,
@@ -74,11 +78,13 @@ const transcriptOutcome = v.union(v.literal("completed"), v.literal("failed"), v
 
 // One stage attempt's transcript as the worker reports it. A file above the worker's size limit is recorded as omitted.
 export const transcriptFields = {
-  stage, model: v.string(), effort: v.string(), outcome: transcriptOutcome, omitted: v.optional(v.literal("too_large")),
+  ...usageStage, model: v.string(), effort: v.string(), outcome: transcriptOutcome, omitted: v.optional(v.literal("too_large")),
   turns: v.number(), toolCalls: v.number(), durationMs: v.number(), release: v.optional(v.string()), fredVersion: v.optional(v.string()), reviewRulesSha: v.optional(v.string()),
 };
 
 const findingCommandRequestFailure = v.union(v.literal("configuration"), v.literal("gitlab"), v.literal("exhausted"));
+
+const cachedConfiguration = v.object({ sha: v.string(), current: v.string() });
 
 export default defineSchema({
   modelCatalog: defineTable({ models: v.array(catalogModel), fetchedAt: v.number() }),
@@ -122,6 +128,7 @@ export default defineSchema({
     sizeLabels: v.optional(v.boolean()),
     // The review pipeline new jobs snapshot at enqueue. Set when the project is connected; the revision guards stale saves.
     stageModels: v.optional(stageModels),
+    modelAccess: v.optional(modelAccess),
     pipelineRevision: v.optional(v.number()),
     // Every bot user a FRED token had in this project, oldest first, so a replaced token still owns its discussions.
     botUserIds: v.optional(v.array(v.string())),
@@ -144,6 +151,12 @@ export default defineSchema({
     problem: v.optional(v.string()),
   }).index("by_project", ["projectId"]),
 
+  repositoryConfigs: defineTable({
+    projectId: v.id("projects"), branch: v.string(), sha: v.string(), checkedAt: v.number(),
+    current: v.optional(v.string()), error: v.optional(v.string()),
+    lastValid: v.optional(cachedConfiguration), priorValid: v.optional(cachedConfiguration),
+  }).index("by_branch", ["projectId", "branch"]).index("by_project", ["projectId", "checkedAt"]),
+
   projectPolicies: defineTable({
     projectId: v.id("projects"),
     provider,
@@ -161,6 +174,7 @@ export default defineSchema({
     mrIid: v.number(),
     headSha: v.string(),
     previousReviewedSha: v.optional(v.string()),
+    configuration: v.optional(v.string()), legacyFallback: v.optional(v.string()),
     previousCriteria: v.optional(reviewCriteria),
     criteria: v.optional(reviewCriteria),
     checkCriteria: v.optional(v.boolean()),
@@ -201,6 +215,7 @@ export default defineSchema({
     costMicroUsd: v.optional(v.number()),
   })
     .index("by_project", ["projectId"])
+    .index("by_project_status_completed", ["projectId", "status", "completedAt"])
     .index("by_status_provider", ["status", "provider"])
     .index("by_status_expiry", ["status", "leaseExpiresAt"])
     .index("by_status_completed", ["status", "completedAt"])
@@ -241,7 +256,9 @@ export default defineSchema({
     storageId: v.optional(v.id("_storage")), bytes: v.number(), recordedAt: v.number(),
   }).index("by_job", ["jobId", "leaseGeneration", "stage"]),
 
-  webhookDeliveries: defineTable({ key: v.string() }).index("by_key", ["key"]),
+  webhookDeliveries: defineTable({
+    key: v.string(), pushScope: v.optional(v.string()), pending: v.optional(v.boolean()),
+  }).index("by_key", ["key"]).index("by_push", ["pushScope"]),
 
   usageEvents: defineTable({
     eventKey: v.optional(v.string()),
@@ -305,7 +322,9 @@ export default defineSchema({
     provider,
     completedAt: v.number(),
     clean: v.boolean(),
-    findings: v.object({ blocking: v.number(), should_fix: v.number(), nit: v.number() }),
+    findings: v.object({ blocking: v.number(), should_fix: v.number(), nit: v.number(),
+      custom: v.optional(v.array(v.object({ id: v.string(), name: v.string(), actionable: v.boolean(), count: v.number(), rank: v.number() }))),
+    }),
     validatorRejected: v.number(),
     claimWaitMs: v.optional(v.number()),
     runMs: v.optional(v.number()),

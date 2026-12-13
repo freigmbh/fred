@@ -1,10 +1,11 @@
-import type { DiagnosticEvent } from "@fred/contracts";
+import { configurationSchema, type DiagnosticEvent } from "@fred/contracts";
 import { httpRouter } from "convex/server";
 import { internal } from "./_generated/api";
 import { httpAction, type ActionCtx } from "./_generated/server";
 import { handleFindingCommand } from "./findingCommandWebhook";
 import { detectTrigger, parseWebhook, sizeLabelHead } from "./gitlab";
 import type { Target } from "./sizeLabels";
+import { inspectBranch, pushEvent } from "./gitlabConfiguration";
 import { matchesSecret } from "./sharedSecret";
 
 function json(body: unknown, status = 200) {
@@ -44,6 +45,14 @@ const gitlabWebhook = httpAction(async (ctx, request) => {
     return json({ error: "body is not JSON" }, 400);
   }
 
+  const push = pushEvent.safeParse(body);
+  if (push.success) {
+    const { project_id, ref, after } = push.data;
+    await ctx.scheduler.runAfter(0, internal.repositoryConfig.validatePush, {
+      gitlabProjectId: String(project_id), branch: ref.slice("refs/heads/".length), sha: after,
+    });
+    return json({ scheduled: true });
+  }
   const command = await handleFindingCommand(ctx, body);
   if (command) return command;
   const parsed = parseWebhook(body);
@@ -73,7 +82,15 @@ const gitlabWebhook = httpAction(async (ctx, request) => {
     }
 
     const deliveryKey = request.headers.get("webhook-id") ?? request.headers.get("Idempotency-Key") ?? await payloadKey(body);
-    const outcome = await ctx.runMutation(internal.enqueue.enqueue, { ...trigger, deliveryKey });
+    if (trigger.kind === "push" && !await ctx.runMutation(internal.enqueue.reservePush, {
+      gitlabProjectId: identity.gitlabProjectId, mrIid: identity.mrIid, provider: trigger.provider, deliveryKey,
+    })) return json({ provider: trigger.provider, kind: trigger.kind, result: "duplicate" });
+    const branch = parsed.event.object_attributes.target_branch;
+    const configuration = branch
+      ? await inspectBranch(ctx, identity.gitlabProjectId, branch).catch(() => null) ?? null : null;
+    const outcome = await ctx.runMutation(internal.enqueue.enqueue, { ...trigger, deliveryKey,
+      ...(configuration ? { configuration } : { pinFailed: true }),
+    });
     return json({ provider: trigger.provider, kind: trigger.kind, ...outcome });
   } catch (error) {
     await recordWebhook(ctx, { kind: "failed", failure: { category: "controller" } }, identity);
@@ -83,4 +100,5 @@ const gitlabWebhook = httpAction(async (ctx, request) => {
 
 const http = httpRouter();
 http.route({ path: "/webhook/gitlab", method: "POST", handler: gitlabWebhook });
+http.route({ path: "/config.schema.json", method: "GET", handler: httpAction(async () => json(configurationSchema())) });
 export default http;

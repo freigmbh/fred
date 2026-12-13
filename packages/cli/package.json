@@ -1,0 +1,25 @@
+{
+  "name": "@fred/cli",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "fred": "./dist/fred.cjs"
+  },
+  "files": [
+    "dist/fred.cjs"
+  ],
+  "engines": {
+    "node": ">=22.9"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "node build.mjs",
+    "tarball": "pnpm build && npm pack ./dist --pack-destination ./dist"
+  },
+  "devDependencies": {
+    "@fred/contracts": "workspace:*",
+    "@types/node": "^22.20.5",
+    "esbuild": "0.28.2",
+    "typescript": "^7.0.2"
+  }
+}

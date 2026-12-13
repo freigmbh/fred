@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { cp, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, cp, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -14,6 +14,7 @@ export async function fixtureProject(root, fixture, { url, adminKey }) {
   const directory = await mkdtemp(join(tmpdir(), `fred-${fixture}-controller-`));
   await cp(join(controller, 'convex'), join(directory, 'convex'), { recursive: true, filter: (path) => !path.endsWith('.test.ts') && !path.endsWith('test.setup.ts') });
   await cp(join(controller, 'fixtures', `${fixture}.ts`), join(directory, 'convex', `${fixture}.ts`));
+  if (fixture === 'e2e') await appendFile(join(directory, 'convex/http.ts'), '\nimport { registerGitLab } from "./e2e";\nregisterGitLab(http);\n');
   await cp(join(controller, 'package.json'), join(directory, 'package.json'));
   await symlink(join(controller, 'node_modules'), join(directory, 'node_modules'));
   await writeFile(join(directory, 'convex.json'), JSON.stringify({ functions: 'convex/' }));

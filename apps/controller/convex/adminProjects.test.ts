@@ -1,4 +1,4 @@
-import { defaultStageModels } from "@fred/contracts";
+import { defaultStageModels, readConfiguration } from "@fred/contracts";
 import { convexTest } from "convex-test";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
@@ -30,7 +30,7 @@ const fredIcon = new Uint8Array(readFileSync(new URL("../../ui/public/fred-icon.
 // Stubs fetch with a GitLab that answers for the tokens in `bots`. Change the returned state to revoke tokens, move their
 // expiry, or refuse avatars. `avatars` holds the uploaded avatar bytes by bot user ID.
 function fakeGitlab() {
-  const state = { unauthorized: false, expiresAt: "2027-01-01" as string | null, labels: [] as string[], requests: 0,
+  const state = { sha: "c".repeat(40), removedAt: "", yaml: null as string | null, readFailed: false, unauthorized: false, expiresAt: "2027-01-01" as string | null, labels: [] as string[], requests: 0,
     avatarRefused: false, avatars: new Map<number, Uint8Array>() };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     state.requests++;
@@ -38,6 +38,15 @@ function fakeGitlab() {
     if (state.unauthorized || !bot) return new Response(null, { status: 401 });
     const path = new URL(String(input)).pathname.replace(/^\/api\/v4\//, "");
     const projectPath = `projects/${bot.project.id}`;
+    if (path === `${projectPath}/repository/branches/main`) return Response.json({ commit: { id: state.sha } });
+    if (path.endsWith("/repository/commits")) {
+      return Response.json(state.removedAt ? [{ id: state.sha }, { id: state.removedAt }] : [{ id: state.sha }]);
+    }
+    if (state.removedAt && new URL(String(input)).searchParams.get("ref") === state.removedAt) return new Response(null, { status: 404 });
+    if (path.endsWith("/repository/tree")) return Response.json([{ path: ".fred/config.yaml", mode: "100644" }]);
+    if (path.endsWith("config.yaml/raw") && state.readFailed) return new Response(null, { status: 503 });
+    if (path.endsWith("config.yaml/raw") && state.yaml !== null) return new Response(state.yaml);
+    if (path.startsWith(`${projectPath}/repository/files/`)) return new Response(null, { status: 404 });
     if (path === "personal_access_tokens/self") {
       return Response.json({ id: bot.id, name: "0 FRED", scopes: ["api"], active: true, revoked: false, expires_at: state.expiresAt });
     }
@@ -190,7 +199,7 @@ it("lists connected projects first with token health and never the token", async
   expect(JSON.stringify(listed)).not.toContain(row!.sealedToken);
 });
 
-it("saves a pipeline at the loaded revision, and only jobs enqueued afterwards use it", async () => {
+it("rechecks the model access of a legacy job while rejecting stale pipeline edits", async () => {
   const { t, projectId } = await connected();
   const before = await t.mutation(internal.enqueue.enqueue, { ...trigger, ...delivery() });
   if (before.result !== "queued") throw new Error("expected queued review");
@@ -201,7 +210,7 @@ it("saves a pipeline at the loaded revision, and only jobs enqueued afterwards u
     stageModels: { ...changedPipeline, validate: { model: "unknown/model", effort: "high" } } })).rejects.toThrow(/unsupported_model_selection/);
   const after = await t.mutation(internal.enqueue.enqueue, { ...trigger, mrIid: 2, deliveryKey: "second" });
   if (after.result !== "queued") throw new Error("expected queued review");
-  expect(await t.mutation(api.jobs.claim, claim)).toMatchObject({ _id: before.jobId, stageModels: defaultStageModels });
+  expect(await t.mutation(api.jobs.claim, claim)).toMatchObject({ _id: before.jobId, stageModels: changedPipeline, legacyFallback: expect.stringContaining("not permitted") });
   expect((await t.run((ctx) => ctx.db.get(after.jobId)))?.stageModels).toEqual(changedPipeline);
   expect(await t.run((ctx) => ctx.db.get(projectId))).toMatchObject({ stageModels: changedPipeline, pipelineRevision: 2 });
 });
@@ -325,4 +334,235 @@ it("names each catalog model by its label, and nothing before a catalog exists",
   expect(await (await setup()).query(api.admin.modelNames, admin)).toEqual({
     "anthropic/claude-fable-5.1": "Fable", "openai/gpt-6.2-sol": "Sol", "new-vendor/new-model": "New model",
   });
+});
+
+it("pins the last valid target on a broken push and falls back again if the admin revokes its model before claim", async () => {
+  const { t, gitlab, projectId } = await connected();
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: defaultStageModels, modelAccess: [changedPipeline.detect], expectedRevision: 1 });
+  const earlier = gitlab.sha;
+  gitlab.yaml = "version: 1\nreview: {language: de}\npipeline:\n  stages: [{id: rules, type: detect, model: new-vendor/new-model}]";
+  await t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha: earlier });
+  gitlab.sha = "d".repeat(40);
+  gitlab.yaml = "version: 1\nunknown: true";
+  expect(await (await webhook(t, "invalid")).json()).toMatchObject({ result: "queued" });
+  const queued = await t.run((ctx) => ctx.db.query("reviewJobs").unique());
+  expect(readConfiguration(queued!.configuration!)).toMatchObject({
+    active: { sha: earlier, review: { language: "de" }, stages: [{ id: "rules" }] },
+    requestedSha: gitlab.sha, warning: expect.stringContaining("unknown"),
+  });
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: defaultStageModels, modelAccess: "defaults", expectedRevision: 2 });
+  const work = await t.mutation(api.jobs.claim, claim);
+  if (work?.kind !== "review") throw new Error("Missing claim");
+  expect(readConfiguration(work.configuration!)).toMatchObject({
+    active: { sha: gitlab.sha, review: { language: "en" }, stages: [{ id: "detect" }, { id: "validate" }] },
+    warning: expect.stringContaining("not permitted"),
+  });
+});
+
+it.each(["checked", "overtaken"])("resets the cache when deletion is %s and invalid YAML follows", async (order) => {
+  const { t, gitlab } = await connected();
+  const push = async (sha: string, yaml: string | null) => {
+    gitlab.sha = sha.repeat(40);
+    gitlab.yaml = yaml;
+    await t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha: gitlab.sha });
+  };
+  await push("a", "version: 1\nreview: {language: de}");
+  if (order === "checked") await push("b", null);
+  else gitlab.removedAt = "b".repeat(40);
+  gitlab.sha = "c".repeat(40);
+  gitlab.yaml = "version: 2";
+  await webhook(t, "broken");
+  const row = await t.run((ctx) => ctx.db.query("reviewJobs").unique());
+  expect(readConfiguration(row!.configuration!)).toMatchObject({ active: { sha: gitlab.sha, review: { language: "en" } }, warning: expect.any(String) });
+});
+
+it("keeps a cached detector on a read outage and inherits the new project default without an unused validator", async () => {
+  const { t, gitlab, projectId } = await connected();
+  gitlab.yaml = "version: 1\nreview: {language: de}\npipeline:\n  stages: [{id: rules, type: detect}]";
+  await t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha: gitlab.sha });
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: changedPipeline, expectedRevision: 1 });
+  await t.mutation(internal.adminModels.replaceCatalog, { models: catalog.filter(({ id }) => id === changedPipeline.detect.model), fetchedAt: 20 });
+  gitlab.readFailed = true;
+  expect(await (await webhook(t, "outage")).json()).toMatchObject({ result: "queued" });
+  const work = await t.mutation(api.jobs.claim, claim);
+  if (work?.kind !== "review") throw new Error("Missing claim");
+  expect(readConfiguration(work.configuration!)).toMatchObject({
+    active: { sha: gitlab.sha, review: { language: "de" }, stages: [{ id: "rules", model: changedPipeline.detect.model }] },
+    requestedSha: gitlab.sha, fallback: "cached", warning: expect.stringContaining("Cannot read"),
+  });
+});
+
+it("keeps an unavailable default model out of push validation when the branch has no configuration", async () => {
+  const { t, gitlab } = await connected();
+  await t.mutation(internal.adminModels.replaceCatalog, { models: catalog.filter(({ id }) => id === changedPipeline.detect.model), fetchedAt: 20 });
+  await t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha: gitlab.sha });
+  expect(await t.run((ctx) => ctx.db.query("repositoryConfigs").first())).toBeNull();
+  expect(await t.run((ctx) => ctx.db.query("webhookDeliveries").first())).toBeNull();
+  expect(await (await webhook(t, "unavailable")).json()).toMatchObject({ result: "failed" });
+});
+
+it("retries unavailable branch and file reads without calling valid YAML invalid", async () => {
+  const { t, gitlab } = await connected();
+  gitlab.yaml = "version: 1";
+  const original = fetch;
+  const outages = new Set(["branches/main", "config.yaml/raw"]);
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if ([...outages].some((suffix) => path.endsWith(suffix) && outages.delete(suffix))) return new Response(null, { status: 503 });
+    return original(input, init);
+  });
+  await t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha: gitlab.sha });
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  const row = await t.run((ctx) => ctx.db.query("repositoryConfigs").unique());
+  expect(row?.lastValid).toBeDefined();
+  expect(await t.run((ctx) => ctx.db.query("webhookDeliveries").collect())).toHaveLength(0);
+});
+
+it("reserves one notice for a superseded commit and reconciles a lost response", async () => {
+  const { t, gitlab } = await connected();
+  const comments: { note: string; author: { id: number } }[] = [];
+  const original = fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input).includes("/comments")) return original(input, init);
+    if (init?.method !== "POST") return Response.json(comments);
+    comments.push({ note: z.object({ note: z.string() }).parse(JSON.parse(String(init.body))).note, author: { id: 901 } });
+    throw new Error("Connection interrupted");
+  });
+  gitlab.yaml = "version: 2";
+  const push = { gitlabProjectId: "7", branch: "main", sha: "a".repeat(40) };
+  await t.action(internal.repositoryConfig.validatePush, push);
+  await t.action(internal.repositoryConfig.validatePush, push);
+  const pending = await t.run((ctx) => ctx.db.query("webhookDeliveries").unique());
+  expect(pending?.pending).toBe(true);
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  expect(comments).toHaveLength(1);
+  const receipt = await t.run((ctx) => ctx.db.query("webhookDeliveries").unique());
+  expect(receipt?._id).toBe(pending?._id);
+  expect(receipt?.pending).toBeUndefined();
+});
+
+it("keeps a newer target even when its branch lookup started before the pinned review", async () => {
+  const slowLookupStarted = Date.now() + 1;
+  const reviewStarted = slowLookupStarted + 1;
+  const { t, gitlab } = await connected();
+  const validate = () => t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha: gitlab.sha });
+  gitlab.yaml = "version: 1";
+  await validate();
+  const pinned = "d".repeat(40);
+  gitlab.sha = pinned;
+  gitlab.yaml = "version: 2";
+  const original = fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.searchParams.get("ref_name")?.endsWith(pinned)) return Response.json([{ id: pinned }]);
+    const response = await original(input, init);
+    if (url.searchParams.get("ref") === pinned && url.pathname.endsWith("config.yaml/raw")) {
+      gitlab.sha = "e".repeat(40);
+      gitlab.yaml = "version: 1\nreview: {language: de}";
+      vi.setSystemTime(slowLookupStarted);
+      await validate();
+      vi.setSystemTime(reviewStarted);
+    }
+    return response;
+  });
+  vi.setSystemTime(reviewStarted);
+  await webhook(t, "racing");
+  const job = await t.run((ctx) => ctx.db.query("reviewJobs").unique());
+  expect(readConfiguration(job!.configuration!)).toMatchObject({ requestedSha: pinned, active: { sha: pinned }, fallback: "defaults" });
+  expect((await t.run((ctx) => ctx.db.query("repositoryConfigs").unique()))?.sha).toBe(gitlab.sha);
+});
+
+it("includes an entirely unpriced reassessment in the review list and model filter", async () => {
+  const { t, gitlab, projectId } = await connected();
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: changedPipeline, expectedRevision: 1 });
+  gitlab.yaml = "version: 1\npipeline:\n  stages: [{id: rules, type: detect}]";
+  await webhook(t, "reassessment");
+  await t.run(async (ctx) => {
+    const job = await ctx.db.query("reviewJobs").unique();
+    await ctx.db.patch(job!._id, { status: "done", completedAt: Date.now(), usageIncomplete: true, usageConfirmedStages: ["rules"],
+      diagnosticJson: JSON.stringify({ phase: "publish", stageId: "fred-reassess", at: Date.now(), droppedEvents: 0, leaseGeneration: 1 }) });
+  });
+  const result = await t.query(api.admin.reviews, { ...admin, models: [changedPipeline.validate.model] });
+  expect(result.rows).toMatchObject([{ pipeline: [{ id: "rules" }, { id: "fred-reassess", ...changedPipeline.validate }] }]);
+});
+
+it("rechecks the latest push when an earlier push saves configuration during inspection", async () => {
+  const { t, gitlab } = await connected();
+  gitlab.yaml = "version: 1";
+  const tip = gitlab.sha;
+  const validate = () => t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha: gitlab.sha });
+  const original = fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("config.yaml/raw?ref=" + tip)) {
+      vi.stubGlobal("fetch", original);
+      gitlab.sha = "b".repeat(40);
+      await validate();
+      gitlab.sha = tip;
+    }
+    return original(input, init);
+  });
+  await validate();
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  const row = await t.run((ctx) => ctx.db.query("repositoryConfigs").unique());
+  expect(row).toMatchObject({ lastValid: { sha: tip }, priorValid: { sha: "b".repeat(40) } });
+});
+
+it("checks explicit effort even when the model matches the project default", async () => {
+  const { t, gitlab } = await connected();
+  gitlab.yaml = "version: 1\npipeline:\n  stages: [{id: rules, type: detect, effort: max}]";
+  await webhook(t, "denied-effort");
+  const job = await t.run((ctx) => ctx.db.query("reviewJobs").unique());
+  expect(readConfiguration(job!.configuration!)).toMatchObject({
+    fallback: "defaults", warning: expect.stringContaining("(max) is not permitted"),
+  });
+});
+
+it("uses the frozen prior configuration when a valid custom stage loses access before claim", async () => {
+  const { t, gitlab, projectId } = await connected();
+  const sha = gitlab.sha;
+  gitlab.yaml = "version: 1\nreview: {language: de}";
+  await t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha });
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: defaultStageModels, modelAccess: [changedPipeline.detect], expectedRevision: 1 });
+  gitlab.sha = "d".repeat(40);
+  gitlab.yaml = "version: 1\npipeline:\n  stages: [{id: rules, type: detect, model: new-vendor/new-model}]";
+  await webhook(t, "revoked");
+  const job = await t.run((ctx) => ctx.db.query("reviewJobs").unique());
+  expect(readConfiguration(job!.configuration!).active.stages).toMatchObject([{ id: "rules" }]);
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: defaultStageModels, modelAccess: "defaults", expectedRevision: 2 });
+  const work = await t.mutation(api.jobs.claim, claim);
+  if (work?.kind !== "review") throw new Error("Missing claim");
+  expect(readConfiguration(work.configuration!)).toMatchObject({
+    requestedSha: gitlab.sha, fallback: "cached", active: { sha, review: { language: "de" } },
+  });
+});
+
+it("stops a detector-only review when open findings require an unavailable reassessment model", async () => {
+  const { t, gitlab, projectId } = await connected();
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: changedPipeline, expectedRevision: 1 });
+  gitlab.yaml = "version: 1\npipeline:\n  stages: [{id: rules, type: detect}]";
+  await webhook(t, "needs-reassessment");
+  const job = await t.run((ctx) => ctx.db.query("reviewJobs").unique());
+  if (!job) throw new Error("Missing review");
+  await t.run(async (ctx) => {
+    const jobId = await ctx.db.insert("reviewJobs", { projectId, developerId: job.developerId, mrIid: job.mrIid, provider: "fred",
+      status: "done", headSha: "prior", triggeredBy: job.triggeredBy });
+    await ctx.db.insert("findings", { jobId, projectId, mrIid: job.mrIid, provider: "fred", status: "posted", disposition: "open",
+      file: "main.ts", title: "Concern", body: "Evidence", severity: "should_fix" });
+  });
+  await t.mutation(internal.adminModels.replaceCatalog, { models: catalog.filter(({ id }) => id === changedPipeline.detect.model), fetchedAt: 20 });
+  expect(await t.mutation(api.jobs.claim, claim)).toBeNull();
+  expect(await t.run((ctx) => ctx.db.get(job._id))).toMatchObject({ status: "failed" });
+});
+
+it("skips a cached configuration whose model is already forbidden at enqueue", async () => {
+  const { t, gitlab, projectId } = await connected();
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: defaultStageModels, modelAccess: "all", expectedRevision: 1 });
+  gitlab.yaml = "version: 1\npipeline:\n  stages: [{id: rules, type: detect, model: new-vendor/new-model}]";
+  await t.action(internal.repositoryConfig.validatePush, { gitlabProjectId: "7", branch: "main", sha: gitlab.sha });
+  await t.mutation(api.admin.savePipeline, { ...admin, projectId, stageModels: defaultStageModels, modelAccess: "defaults", expectedRevision: 2 });
+  gitlab.sha = "d".repeat(40);
+  gitlab.yaml = "version: 2";
+  expect(await (await webhook(t, "invalid-after-revocation")).json()).toMatchObject({ result: "queued" });
+  const job = await t.run((ctx) => ctx.db.query("reviewJobs").unique());
+  expect(readConfiguration(job!.configuration!)).toMatchObject({ fallback: "defaults", active: { sha: gitlab.sha } });
 });

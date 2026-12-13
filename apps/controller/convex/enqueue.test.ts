@@ -37,11 +37,15 @@ function post(t: ReturnType<typeof convexTest>, body: unknown, token = secret, d
 beforeEach(() => {
   vi.useFakeTimers();
   vi.stubEnv("GITLAB_WEBHOOK_SECRET", secret);
+  vi.stubEnv("GITLAB_URL", "https://gitlab.invalid");
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => input.includes("/repository/branches/")
+    ? Response.json({ commit: { id: "c".repeat(40) } }) : new Response(null, { status: 404 })));
   vi.stubEnv("FRED_TOKEN_KEY", testTokenKey);
   vi.stubEnv("FRED_MAINTENANCE_MODE", undefined);
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
 
@@ -166,6 +170,24 @@ describe("POST /webhook/gitlab", () => {
     expect(await t.run((ctx) => ctx.db.query("reviewJobs").collect())).toMatchObject([
       { provider: "fred", developerId: developers[0]!._id, triggeredBy: "42" },
     ]);
+  });
+
+  it.each([["push", pushWhileAssigned], ["assignment", reviewerAdded]] as const)(
+    "keeps the newer %s queued when a push finishes inspection late", async (kind, event) => {
+    const { t, seeded } = setup();
+    await seeded;
+    const newer = structuredClone(event);
+    newer.object_attributes.last_commit.id = "b".repeat(40);
+    vi.mocked(fetch).mockImplementationOnce(async () => {
+      const second = await post(t, newer, secret, "second");
+      expect(await second.json()).toMatchObject({ result: "queued" });
+      return Response.json({ commit: { id: "c".repeat(40) } });
+    });
+    const first = await post(t, pushWhileAssigned, secret, "first");
+    if (kind === "push") expect(await first.json()).toMatchObject({ result: "superseded" });
+    expect(await (await post(t, pushWhileAssigned, secret, "first")).json()).toMatchObject({ result: "duplicate" });
+    const jobs = await t.run((ctx) => ctx.db.query("reviewJobs").collect());
+    expect(jobs.find((job) => job.headSha === newer.object_attributes.last_commit.id)?.status).toBe("queued");
   });
 
   it("a push supersedes queued jobs and queues one for the assigned bot", async () => {

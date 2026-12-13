@@ -3,6 +3,7 @@ import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { applyFindingDecision, decisionEligible, findingReference, findingsFor } from "./findingLifecycle";
+import { germanForMr, rejectionMessage } from "./gitlabMessages";
 import { gitlabWebUrl } from "./gitlabConfig";
 import { finishedBy, grantLease, LEASE_MS, leaseLive, requireLease } from "./lease";
 import { mrBusy } from "./mrWork";
@@ -36,7 +37,8 @@ async function reply(ctx: MutationCtx, command: Pick<Command, "projectId" | "mrI
 // Posts the failure comment of one attempt, lease generation `generation`, of a command.
 async function replyFailure(ctx: MutationCtx, command: Command, generation: number, message: string) {
   await reply(ctx, command, noteKeys.commandFailure(command.projectId, command.noteId, generation),
-    `Finding command publication failed: ${message}. ${command.resultJson === undefined ? "No decision was applied." : "The decision is retained."}`);
+    await germanForMr(ctx, command) ? `Antwort konnte nicht veröffentlicht werden. ${command.resultJson === undefined ? "Keine Entscheidung angewendet." : "Die Entscheidung bleibt erhalten."}`
+      : `Finding command publication failed: ${message}. ${command.resultJson === undefined ? "No decision was applied." : "The decision is retained."}`);
 }
 
 async function findingByReference(ctx: QueryCtx, reference: string) {
@@ -97,7 +99,7 @@ export const enqueue = internalMutation({
       ?? target.rejection;
     const scope = { projectId: project._id, mrIid: args.mrIid, noteId: args.noteId, provider: "fred" as const };
     if (!finding || rejection) {
-      await reply(ctx, scope, noteKeys.commandRejection(project._id, args.noteId), `Finding command rejected: ${rejection}`);
+      await reply(ctx, scope, noteKeys.commandRejection(project._id, args.noteId), await rejectionMessage(ctx, scope, rejection ?? ""));
       return { rejected: true };
     }
     const id = await ctx.db.insert("findingCommands", { ...scope, action: args.action, actorId: args.actorId, findingId: finding._id,
@@ -182,13 +184,19 @@ async function decisionPublicationFor(ctx: QueryCtx, command: Command, finding: 
     return `[${item.reference}](${mrUrl}${noteId ? `#note_${noteId}` : ""})`;
   });
   const reason = command.reason.replace(/[\\`*_{}\[\]<>()!|]/g, "\\$&");
-  const undo = after === "dismissed" ? ` Undo with \`fred undo ${eventKey} <reason>\`.` : "";
-  const body = [
+  const de = await germanForMr(ctx, command);
+  const undo = after === "dismissed" ? de ? ` Rückgängig mit \`fred undo ${eventKey} <Grund>\`.` : ` Undo with \`fred undo ${eventKey} <reason>\`.` : "";
+  const body = (de ? [
+    `GitLab-Nutzer ${command.actorId} hat Befund ${findingReference(finding)} ${after === "open" ? "wieder geöffnet" : "verworfen"}.`,
+    `Grund: ${reason}`,
+    `Entscheidung: \`${eventKey}\`.${undo}`,
+    `Noch zu bearbeiten: ${remaining.length}.${links.length ? ` ${links.join(", ")}` : ""}`,
+  ] : [
     `Finding ${findingReference(finding)} ${after === "open" ? "reopened" : "dismissed"} by GitLab user ${command.actorId}.`,
     `Reason: ${reason}`,
     `Decision: \`${eventKey}\`.${undo}`,
     `${remaining.length} actionable findings remain.${links.length ? ` ${links.join(", ")}` : ""}`,
-  ].join("\n\n");
+  ]).join("\n\n");
   return decisionPublication.parse({ body, ...(finding.discussionId ? { discussionId: finding.discussionId } : {}),
     resolved: after !== "open", label: remaining.length ? "findings" : "clean" });
 }
@@ -202,8 +210,8 @@ export const prepare = mutation({ args: auth, handler: async (ctx, args) => {
   const after = command.action === "dismiss" ? "dismissed" : "open";
   const expectedDecisionId = command.expectedDecisionRef === null ? null : (await decisionByReference(ctx, command.expectedDecisionRef))?._id;
   if (expectedDecisionId === undefined || !decisionEligible(finding, expectedDecisionId, after)) {
-    await reply(ctx, command, noteKeys.commandRejection(command.projectId, command.noteId), `Finding command rejected: ${expectedDecisionId === undefined ? unappliedDecision
-      : "The finding changed or is not eligible. Use its current finding or decision reference."}`);
+    await reply(ctx, command, noteKeys.commandRejection(command.projectId, command.noteId), await rejectionMessage(ctx, command, expectedDecisionId === undefined ? unappliedDecision
+      : "The finding changed or is not eligible. Use its current finding or decision reference."));
     await ctx.db.patch(command._id, { status: "done" });
     return null;
   }

@@ -53,7 +53,7 @@ try {
     key = (await docker('exec', name, './generate_admin_key.sh')).stdout.trim();
   }
   project = await fixtureProject(root, 'e2e', { url, adminKey: key });
-  await project.deploy({ WORKER_SECRET: 'e2e-worker', GITLAB_WEBHOOK_SECRET: 'e2e-hook', FRED_TOKEN_KEY: randomBytes(32).toString('base64'), FRED_E2E_ONLY: '1' }, 'disable');
+  await project.deploy({ WORKER_SECRET: 'e2e-worker', GITLAB_WEBHOOK_SECRET: 'e2e-hook', FRED_TOKEN_KEY: randomBytes(32).toString('base64'), FRED_E2E_ONLY: '1', GITLAB_URL: 'http://127.0.0.1:3211' }, 'disable');
   console.log('Running concurrent worker, webhook, accounting, and publication recovery checks.');
   const child = spawn(resolve(root, 'node_modules/.bin/vitest'), ['run', '--config', 'vitest.e2e.config.ts'], {
     cwd: root, stdio: 'inherit', env: { ...process.env, FRED_E2E_URL: url, FRED_E2E_SITE: site, FRED_E2E_KEY: key },

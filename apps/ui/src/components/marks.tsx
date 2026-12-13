@@ -3,7 +3,7 @@ import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, ExternalLinkIco
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useAdminQuery, type AdminCall } from "@/lib/admin";
-import { api, providerLabel, type Provider, type Severity, type StageModels } from "@/lib/api";
+import { api, providerLabel, type Provider, type FindingCounts, type Review, type StageModels } from "@/lib/api";
 import { mrLabel, reasonSentence, severities, severityLabel, severityTone, shortSha, type Tone, phaseLabel } from "@/lib/display";
 import { none } from "@/lib/format";
 import { markdownBlocks, type Inline } from "@/lib/markdown";
@@ -94,8 +94,10 @@ const severitySquare: Record<Tone, string> = { bad: "bg-bordeaux", warn: "bg-war
 
 // A finding's severity: a small square in its color (blocking Bordeaux, should fix amber, nit gray) beside the word in ink,
 // as the square carries the tone and the word stays readable, like status words.
-export function SeverityMark({ severity }: { severity: Severity }) {
-  return <span className="inline-flex shrink-0 items-center gap-1.5 pt-px text-xs font-medium whitespace-nowrap"><i className={cn("size-2 rounded-xs", severitySquare[severityTone[severity]])} aria-hidden />{severityLabel[severity]}</span>;
+export function SeverityMark({ severity, level }: Pick<NonNullable<Review>["findings"][number], "severity" | "level">) {
+  const builtin = severities.find((item) => item === severity);
+  const tone = level ? level.actionable ? "warn" : "off" : builtin ? severityTone[builtin] : "off";
+  return <span className="inline-flex min-w-0 items-center gap-1.5 pt-px text-xs font-medium [overflow-wrap:anywhere]"><i className={cn("size-2 shrink-0 rounded-xs", severitySquare[tone])} aria-hidden />{level?.name ?? (builtin ? severityLabel[builtin] : severity)}</span>;
 }
 
 // What an expandable table row hands the cells inside it: whether it is open, and how to toggle it.
@@ -183,11 +185,16 @@ export function Loading({ className }: { className?: string }) {
 
 // Posted findings per severity as square marks with counts, wrapping between marks: "■ 3 blocking ■ 4 should fix ■ 8 nit".
 // Zero counts are left out; nothing renders when all are zero.
-export function SeveritySplit({ counts, className }: { counts: Record<Severity, number>; className?: string }) {
+export function SeveritySplit({ counts, className }: { counts: FindingCounts; className?: string }) {
   const shown = severities.filter((severity) => counts[severity] > 0);
-  if (shown.length === 0) return null;
+  if (!shown.length && !counts.custom?.length) return null;
   return (
     <span className={cn("inline-flex flex-wrap items-center gap-x-2 gap-y-0.5", className)}>
+      {counts.custom?.map((item) => (
+        <span key={JSON.stringify([item.id, item.name, item.actionable])} className="inline-flex min-w-0 items-center gap-1 [overflow-wrap:anywhere]">
+          <i className={cn("size-2 shrink-0 rounded-xs", severitySquare[item.actionable ? "warn" : "off"])} aria-hidden />{item.count} {item.name}
+        </span>
+      ))}
       {shown.map((severity) => (
         <span key={severity} className="inline-flex items-center gap-1 whitespace-nowrap">
           <i className={cn("size-2 rounded-xs", severitySquare[severityTone[severity]])} aria-hidden />{counts[severity]} {severityLabel[severity]}

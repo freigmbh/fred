@@ -21,6 +21,7 @@ import type * as developers from "../developers.js";
 import type * as diagnostics from "../diagnostics.js";
 import type * as diagnosticCapture from "../diagnosticCapture.js";
 import type * as enqueue from "../enqueue.js";
+import type * as repositoryConfig from "../repositoryConfig.js";
 import type * as gitlab from "../gitlab.js";
 import type * as gitlabApi from "../gitlabApi.js";
 import type * as gitlabConfig from "../gitlabConfig.js";
@@ -72,6 +73,7 @@ declare const fullApi: ApiFromModules<{
   diagnostics: typeof diagnostics;
   diagnosticCapture: typeof diagnosticCapture;
   enqueue: typeof enqueue;
+  repositoryConfig: typeof repositoryConfig;
   gitlab: typeof gitlab;
   gitlabApi: typeof gitlabApi;
   gitlabConfig: typeof gitlabConfig;

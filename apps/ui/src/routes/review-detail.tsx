@@ -7,9 +7,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { CommitMark, CopyButton, Empty, Loading, ModelMark, OwnerName, retryStep, ReviewText, SectionLabel, SeverityMark, Status, TechnicalDetails as TechnicalDetailsBox, WhyItStopped, type FactEntry } from "@/components/marks";
 import { useAdminCall, useAdminQuery } from "@/lib/admin";
 import { api, type Review as ReviewData, type Reviews as ReviewsData } from "@/lib/api";
-import { failureLine, failureSentence, mrLabel, shortSha, usageText, workerText } from "@/lib/display";
+import { postedCount, failureLine, failureSentence, mrLabel, shortSha, usageText, workerText } from "@/lib/display";
 import { compact, duration, fileSize, none, time, usd } from "@/lib/format";
-import { queueSteps, stepOfPhase } from "@/lib/queue";
+import { stepOfPhase } from "@/lib/queue";
 import { saveFile } from "@/lib/save-file";
 
 type Row = ReviewsData["rows"][number];
@@ -29,9 +29,12 @@ export function ReviewDetail({ row, gitlabUrl }: { row: Row; gitlabUrl: string |
   return (
     <div className={recordMeasure}>
       <RecordHeader project={row.project} mrIid={row.mrIid} gitlabUrl={gitlabUrl}>{stopped ? <StopReason row={row} detail={detail} /> : row.status === "done" ? <Outcome row={row} /> : null}</RecordHeader>
-      <Stages usage={detail.usage} stageModels={row.stageModels} done={row.status === "done"} stoppedIn={row.status === "failed" ? detail.phase : null} stopReason={row.failureReason} publication={detail.publication} runMs={detail.runMs} />
+      <Stages job={detail.job} usage={detail.usage} stageModels={row.stageModels} done={row.status === "done"} stoppedIn={row.status === "failed" ? detail.phase : null} stopReason={row.failureReason} publication={detail.publication} runMs={detail.runMs} />
       <FindingsList findings={detail.findings} blobUrl={gitlabUrl && row.project ? `${gitlabUrl}/${row.project.path}/-/blob/${row.headSha}` : null} />
-      {detail.summary ? <Block title="Model summary"><ReviewText text={detail.summary} className="max-w-[65ch]" /></Block> : null}
+      {detail.summary ? <details className="min-w-0">
+        <summary className="cursor-pointer text-muted-foreground">Original GitLab summary source</summary>
+        <pre className="mt-2 max-h-80 overflow-auto rounded-md border p-3 text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{detail.summary}</pre>
+      </details> : null}
       {!stopped && !detail.summary && detail.findings.length === 0 ? <p className="text-muted-foreground">No summary or findings were stored.</p> : null}
       <JobFacts jobId={row.jobId} developer={row.developer} projectUrl={gitlabUrl && row.project ? `${gitlabUrl}/${row.project.path}` : null} detail={detail} open={stopped} />
       {detail.collectTranscripts && detail.transcripts.length ? <TranscriptList transcripts={detail.transcripts} /> : null}
@@ -62,11 +65,12 @@ export function RecordHeader({ project, mrIid, gitlabUrl, children }: { project:
 // FRED's own account of a finished review, before anything the model wrote: how many findings it posted, or that it
 // posted none, with what validation threw out as a quiet second line.
 function Outcome({ row }: { row: Row }) {
-  const posted = row.findings.blocking + row.findings.should_fix + row.findings.nit;
+  const posted = postedCount(row.findings);
   const rejects = row.findings.rejected;
   return (
     <div>
       <p className="text-[0.9375rem] font-semibold">{posted ? `${posted} ${posted === 1 ? "finding" : "findings"} posted` : "No findings posted"}</p>
+      {row.verdict ? <p className="mt-0.5 text-muted-foreground">{row.verdict === "clean" ? "No actionable findings" : "Actionable findings remain"}</p> : null}
       {rejects ? <p className="mt-0.5 text-muted-foreground">{rejects} more rejected by validation</p> : null}
     </div>
   );
@@ -114,9 +118,9 @@ function FindingItem({ finding, blobUrl }: { finding: Finding; blobUrl: string |
   const muted = dropped(finding);
   const state = [finding.status === "posted" ? null : statusWord[finding.status], finding.disposition && finding.disposition !== "open" ? finding.disposition : null].filter(Boolean).join(", ");
   return (
-    <li className={cn("py-3 sm:grid sm:grid-cols-[5.5rem_minmax(0,1fr)] sm:items-baseline", muted && "text-muted-foreground")}>
+    <li className={cn("py-3 sm:grid sm:grid-cols-[7rem_minmax(0,1fr)] sm:gap-x-3 sm:items-baseline", muted && "text-muted-foreground")}>
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 sm:contents">
-        <SeverityMark severity={finding.severity} />
+        <SeverityMark level={finding.level} severity={finding.severity} />
         <span className="min-w-0 flex-1 basis-48 font-semibold sm:basis-auto">{finding.title}{state ? <span className="ml-2 text-xs font-normal text-muted-foreground">{state}</span> : null}</span>
       </div>
       <div className="sm:col-start-2">
@@ -146,30 +150,34 @@ const rail: Record<StepState, string> = {
 // job's run time (`runMs`) comes last, as wide as a step. Token counts are in the technical details; a stage OpenRouter
 // did not price shows "gap". A stage outside the track, as the retired bots
 // recorded, gets its own step after Validate.
-export function Stages({ usage, stageModels, done, stoppedIn, stopReason, publication, runMs }: {
-  usage: Detail["usage"]; stageModels: Row["stageModels"]; done: boolean; stoppedIn?: string | null; stopReason?: string | null; publication?: Detail["publication"];
+export function Stages({ job, usage, stageModels, done, stoppedIn, stopReason, publication, runMs }: {
+  job: Detail["job"]; usage: Detail["usage"]; stageModels: Row["stageModels"]; done: boolean; stoppedIn?: string | null; stopReason?: string | null; publication?: Detail["publication"];
   runMs?: number | null;
 }) {
   const stopWord = stopReason === "timeout" ? "timed out" : "stopped here";
   const total = usage.reduce((sum, row) => sum + row.costUsd, 0);
-  const extra = [...new Set(usage.map((row) => row.stage).filter((stage) => !queueSteps.some((step) => step === stage)))];
-  const stoppedStep = stoppedIn ? stepOfPhase(stoppedIn) : null;
+  const configured = job.pipeline?.map((stage) => stage.id) ?? ["detect", "validate"];
+  const modelSteps = [...new Set([...configured, ...usage.map((row) => row.stageId)])];
+  const phase = stoppedIn ? stepOfPhase(stoppedIn) : null;
+  const stoppedStep = phase === "detect" || phase === "validate" ? job.stageId ?? phase : phase;
   // Checkout carries no model and no cost, so it shows only when it is the news: the job stopped there, or never got
   // anywhere.
   const showCheckout = stoppedStep === "checkout" || (!done && stoppedStep === null && usage.length === 0);
-  const steps = [...(showCheckout ? ["checkout"] : []), "detect", "validate", ...extra, "publish"];
+  const steps = [...(showCheckout ? ["checkout"] : []), ...modelSteps, "publish"];
   const stopAt = stoppedStep ? steps.indexOf(stoppedStep) : -1;
   const stateOf = (step: string, index: number): StepState => done ? "reached"
     : stopAt >= 0 ? (index < stopAt ? "reached" : index === stopAt ? "stopped" : "pending")
-    : usage.some((row) => row.stage === step) || (step === "checkout" && usage.length > 0) ? "reached" : "pending";
-  const effortOf = (stage: string) => (stage === "detect" || stage === "validate" ? stageModels?.[stage].effort : undefined);
+    : usage.some((row) => row.stageId === step) || (step === "checkout" && usage.length > 0) ? "reached" : "pending";
+  const effortOf = (stage: string) => job.pipeline?.find((item) => item.id === stage)?.effort ?? (stage === "detect" || stage === "validate" ? stageModels?.[stage].effort : undefined);
   const unconfirmed = publication && publication.total !== null && publication.acknowledged < publication.total;
   return (
     <section className="min-w-0" aria-label="Stages">
-      <ol className="grid gap-x-1.5 gap-y-1 sm:grid-cols-[repeat(var(--cells),minmax(0,1fr))]" style={{ "--cells": steps.length + 1 } as CSSProperties}>
+      {job.legacyFallback ? <p className="mb-3 text-warning">{job.legacyFallback}</p> : null}
+      {job.configuration?.warning ? <p className="mb-3 text-warning [overflow-wrap:anywhere]">Configuration fallback from {shortSha(job.configuration.requestedSha)} to {job.configuration.fallback === "cached" ? `cached ${shortSha(job.configuration.activeSha)}` : "project defaults"}. {job.configuration.warning}</p> : null}
+      <ol className="grid gap-x-1.5 gap-y-1 sm:grid-cols-[repeat(var(--cells),minmax(0,1fr))]" style={{ "--cells": Math.min(steps.length + 1, 4) } as CSSProperties}>
         {steps.map((step, index) => {
           const state = stateOf(step, index);
-          const rows = usage.filter((row) => row.stage === step);
+          const rows = usage.filter((row) => row.stageId === step);
           const [first] = rows;
           const effort = effortOf(step);
           return (
@@ -177,7 +185,7 @@ export function Stages({ usage, stageModels, done, stoppedIn, stopReason, public
               <i aria-hidden className={cn("shrink-0 rounded-full sm:block", rail[state])} />
               <div className="min-w-0 flex-1 py-1 sm:pt-2 sm:pr-5 sm:pb-0">
                 <div className="flex items-baseline gap-2">
-                  <span className={cn("capitalize", state === "pending" ? "text-faint" : "font-medium")}>{step}</span>
+                  <span className={cn("[overflow-wrap:anywhere]", state === "pending" ? "text-faint" : "font-medium")}>{step}</span>
                   {state === "stopped" ? <span className="font-medium whitespace-nowrap text-bordeaux">{stopWord}</span> : null}
                   {state === "pending" && !done ? <span className="sr-only">not reached</span> : null}
                   {rows.length ? <span className="ml-auto tabular-nums">{usd(rows.reduce((sum, row) => sum + row.costUsd, 0))}</span> : null}
@@ -230,6 +238,7 @@ export function JobFacts({ jobId, developer, projectUrl, detail, open }: { jobId
         {job.previousReviewedSha ? <span className="text-muted-foreground">re-review of <span className="font-mono">{shortSha(job.previousReviewedSha, 12)}</span></span> : null}
       </span>
     ), "wide"],
+    ["Configuration", job.configuration ? `${job.configuration.branch} · ${shortSha(job.configuration.activeSha)}` : null],
     ["Budget owner", <OwnerName developer={developer} />],
     ["Requested by", `GitLab user ${job.triggeredBy}`],
     ["Queued", time(job.createdAt)],
@@ -255,7 +264,7 @@ function TokenTable({ usage }: { usage: Detail["usage"] }) {
       <tbody>
         {usage.map((row, index) => (
           <tr key={index}>
-            <th scope="row" className="text-left font-normal text-muted-foreground capitalize">{row.stage}</th>
+            <th scope="row" className="text-left font-normal text-muted-foreground capitalize">{row.stageId}</th>
             {[row.inputTokens, row.cachedInputTokens, row.outputTokens].map((tokens, at) => <td key={at} className={cn("text-right", at > 0 && "pl-4 sm:pl-5")}>{compact(tokens)}</td>)}
           </tr>
         ))}
@@ -278,7 +287,7 @@ function TranscriptList({ transcripts }: { transcripts: Transcript[] }) {
           <TableBody>
             {transcripts.map((transcript) => (
               <TableRow key={transcript._id}>
-                <TableCell className="capitalize">{transcript.stage}</TableCell>
+                <TableCell className="capitalize">{transcript.stageId}</TableCell>
                 {showGeneration ? <TableCell className="text-right tabular-nums text-muted-foreground">{transcript.leaseGeneration}</TableCell> : null}
                 <TableCell>{transcript.outcome === "completed" ? outcomeLabel.completed : <Status tone="bad">{outcomeLabel[transcript.outcome]}</Status>}</TableCell>
                 <TableCell><span className="inline-flex items-center gap-2 whitespace-nowrap" title={`${transcript.model}, ${transcript.effort} effort`}><ModelMark model={transcript.model} /><span className="text-muted-foreground">{transcript.effort} effort</span></span></TableCell>
@@ -304,7 +313,7 @@ function TranscriptFile({ transcript }: { transcript: Transcript }) {
   return (
     <span className="inline-flex items-center justify-end gap-2 whitespace-nowrap">
       {error ? <span className="text-bordeaux" role="alert">{error}</span> : null}
-      <Button variant="outline" size="sm" disabled={pending} onClick={() => void download()} aria-label={`Download ${transcript.stage} transcript, lease generation ${transcript.leaseGeneration}`}>
+      <Button variant="outline" size="sm" disabled={pending} onClick={() => void download()} aria-label={`Download ${transcript.stageId} transcript, lease generation ${transcript.leaseGeneration}`}>
         {pending ? "Downloading…" : "Download"}
       </Button>
     </span>

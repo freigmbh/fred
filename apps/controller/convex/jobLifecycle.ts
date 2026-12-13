@@ -1,9 +1,10 @@
-import { diagnosticSnapshot, failureSummary, provider, reviewFailureHeading, type DiagnosticSnapshot, type StoredDiagnosticFailure } from "@fred/contracts";
+import { fallbackNotice, readConfiguration, diagnosticSnapshot, failureSummary, provider, reviewFailureHeading, type DiagnosticSnapshot, type StoredDiagnosticFailure } from "@fred/contracts";
 import { internal } from "./_generated/api";
 import { captureJob, capture, readSnapshot, snapshotJsonLimit } from "./diagnosticCapture";
 import type { Doc } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { REPORTED_EXPIRY } from "./lease";
+import { german, germanDenial, germanFailure } from "./gitlabMessages";
 import { scheduleMrNote } from "./mrNotes";
 import { noteKeys } from "./noteKeys";
 import type { Denial } from "./policy";
@@ -22,24 +23,30 @@ export async function jobsWithStatus(ctx: QueryCtx, status: Job["status"], provi
 // When a finished job ended: its completion time, or its creation time for a denial at claim, which never completes.
 export const endedAt = (job: Job) => job.completedAt ?? job._creationTime;
 
-async function scheduleJobNote(ctx: MutationCtx, job: Job, key: string, body: string, failureJson?: string) {
+function withWarning(configuration: string | undefined, body: string) {
+  return [configuration && fallbackNotice(readConfiguration(configuration)), body].filter(Boolean).join("\n\n");
+}
+
+export async function scheduleJobNote(ctx: MutationCtx, job: Job, key: string, body: string, failureJson?: string) {
   const project = await ctx.db.get(job.projectId);
   if (!project) throw new Error(`job ${job._id} references a missing project`);
   await scheduleMrNote(ctx, {
     key, jobId: job._id, ...(failureJson ? { failureJson } : {}),
-    gitlabProjectId: project.gitlabProjectId, projectPath: project.path, mrIid: job.mrIid, provider: job.provider, body,
+    gitlabProjectId: project.gitlabProjectId, projectPath: project.path, mrIid: job.mrIid, provider: job.provider, body: withWarning(job.configuration, [job.legacyFallback, body].filter(Boolean).join("\n\n")),
   });
 }
 
 // What a denial is about: a queued job at claim, or a review request at enqueue before any job exists.
 type DenialSubject =
   | { job: Job }
-  | { project: Doc<"projects">; mrIid: number; headSha: string; provider: Job["provider"]; developerId: Job["developerId"]; triggeredBy: string };
+  | { project: Doc<"projects">; mrIid: number; headSha: string; provider: Job["provider"]; developerId: Job["developerId"]; triggeredBy: string; configuration?: string | undefined };
 
 // Records a policy denial: the denied job status at claim, the failure row, the denial comment, and the diagnostic event.
 export async function denyReview(ctx: MutationCtx, subject: DenialSubject, denial: Denial, at: number) {
   const action = "job" in subject && subject.job.retryCount ? "AI review retry blocked" : "AI review not run";
-  const body = `${action}: ${denial.reason}`;
+  const de = german("job" in subject ? subject.job.configuration : subject.configuration);
+  const body = de ? `${"job" in subject && subject.job.retryCount ? "Wiederholung abgelehnt" : "Prüfung abgelehnt"}: ${germanDenial(denial)}`
+    : `${action}: ${denial.reason}`;
   const event = { kind: "denied", phase: "queue", at, reason: denial.gate } as const;
   if ("job" in subject) {
     const { job } = subject;
@@ -51,7 +58,7 @@ export async function denyReview(ctx: MutationCtx, subject: DenialSubject, denia
   }
   const { project, mrIid, headSha, provider, developerId, triggeredBy } = subject;
   await scheduleMrNote(ctx, { key: noteKeys.enqueueDenial(project._id, mrIid, headSha, provider, denial.reason),
-    gitlabProjectId: project.gitlabProjectId, projectPath: project.path, mrIid, provider, body });
+    gitlabProjectId: project.gitlabProjectId, projectPath: project.path, mrIid, provider, body: withWarning(subject.configuration, body) });
   await recordFailure(ctx, { projectId: project._id, mrIid, provider, kind: "denied", reason: denial.gate, summary: denial.reason, developerId, triggeredBy, at });
   await capture(ctx, { gitlabProjectId: project.gitlabProjectId, projectPath: project.path, mrIid, provider }, event);
 }
@@ -90,7 +97,8 @@ export async function deferRateLimit(ctx: MutationCtx, job: Job, snapshot: Diagn
   if (count === 0) {
     const when = new Date(retryAt).toISOString().slice(0, 19).replace("T", " ");
     await scheduleJobNote(ctx, job, noteKeys.jobRetry(job._id),
-      `Provider rate limit reached. FRED will retry automatically after ${when} UTC if commit ${job.headSha.slice(0, 8)} is still current.`);
+      german(job.configuration) ? `Anfragelimit erreicht. FRED versucht es nach ${when} UTC erneut, wenn Commit ${job.headSha.slice(0, 8)} noch aktuell ist.`
+        : `Provider rate limit reached. FRED will retry automatically after ${when} UTC if commit ${job.headSha.slice(0, 8)} is still current.`);
   }
   await captureJob(ctx, job, { kind: "queued", phase: "queue", at, outcome: "retry" });
   return "queued" as const;
@@ -109,7 +117,8 @@ export async function failJob(ctx: MutationCtx, job: Job, reason: NonNullable<Jo
   await ctx.db.patch(job._id, { status: "failed", failureReason: reason, denialReason: text, completedAt: at, diagnosticJson: failureJson });
   await recordFailure(ctx, jobFailure(job, { kind: "failed", reason, summary: text, at, failure }));
   await scheduleJobNote(ctx, job, noteKeys.jobFailure(job._id, leaseGeneration),
-    `${reviewFailureHeading}: ${text}. Remove and re-add this reviewer to retry (job ${job._id})`, failureJson);
+    german(job.configuration) ? `Prüfung fehlgeschlagen: ${germanFailure(failure, text)}. Entferne FRED und füge ihn erneut hinzu (Auftrag ${job._id}).`
+      : `${reviewFailureHeading}: ${text}. Remove and re-add this reviewer to retry (job ${job._id})`, failureJson);
   await captureJob(ctx, job, { kind: "failed", phase: failureSnapshot.phase, at,
     ...(reason === "stale" ? { reason: "lease_expired" } : {}), ...(failure ? { failure } : {}) });
 }

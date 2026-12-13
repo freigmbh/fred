@@ -10,8 +10,9 @@ import { useAdminCall } from "@/lib/admin";
 import { api, type Projects } from "@/lib/api";
 import { projectName, projectNamespace } from "@/lib/display";
 import { ago, date, sentenceStart, time } from "@/lib/format";
-import { expiryText, pipelineValid, roleName, samePipeline, tokenHealth, type Pipeline, type ProjectRow } from "@/lib/projects";
+import { expiryText, pipelineValid, roleName, samePipeline, supportsEffort, tokenHealth, type Pipeline, type ProjectRow } from "@/lib/projects";
 import { ConnectForm, PipelineHeading, PipelineRows } from "./project-forms";
+import { RepositoryConfiguration } from "./repository-configuration";
 
 type Token = NonNullable<ProjectRow["token"]>;
 type OnConnected = (path: string, notice: string) => void;
@@ -176,13 +177,15 @@ function PipelineEditor({ project, pipeline, data }: { project: ProjectRow; pipe
   const savePipeline = useMutation(api.admin.savePipeline);
   const call = useAdminCall();
   const [draft, setDraft] = useState(pipeline);
-  const changed = !samePipeline(draft, pipeline);
-  const valid = pipelineValid(draft, data.catalog);
+  const [access, setAccess] = useState(project.modelAccess);
+  const changed = !samePipeline(draft, pipeline) || JSON.stringify(access) !== JSON.stringify(project.modelAccess);
+  const valid = pipelineValid(draft, data.catalog) && (!Array.isArray(access) || (access.length > 0 &&
+    access.every(({ model, effort }) => supportsEffort(data.catalog.find((item) => item.id === model), effort))));
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!changed || !valid) return;
     await call.run(async (credential) => {
-      await savePipeline({ credential, projectId: project.projectId, stageModels: draft, expectedRevision: project.pipelineRevision });
+      await savePipeline({ credential, projectId: project.projectId, stageModels: draft, modelAccess: access, expectedRevision: project.pipelineRevision });
       return "Saved";
     }, "Save failed. Your edits are kept.");
   }
@@ -192,13 +195,15 @@ function PipelineEditor({ project, pipeline, data }: { project: ProjectRow; pipe
         <fieldset disabled={call.busy} className="min-w-0 divide-y"><legend className="sr-only">Review pipeline of {project.path}</legend>
           <PipelineRows idPrefix={project.projectId} pipeline={draft} data={data} onChange={(next) => { setDraft(next); call.reset(); }} />
         </fieldset>
+      </Box>
+      <RepositoryConfiguration project={project} data={data} access={access} disabled={call.busy} onChange={(value) => { setAccess(value); call.reset(); }}>
         {changed || call.error || call.message ? (
           <BoxFooter status={changed ? <span className="text-muted-foreground">{call.error ? <CallStatus call={call} /> : "Unsaved. Applies to newly queued reviews."}</span> : <CallStatus call={call} />}>
-            {changed ? <Button type="button" variant="ghost" disabled={call.busy} onClick={() => { setDraft(pipeline); call.reset(); }}>Reset</Button> : null}
+            {changed ? <Button type="button" variant="ghost" disabled={call.busy} onClick={() => { setDraft(pipeline); setAccess(project.modelAccess); call.reset(); }}>Reset</Button> : null}
             {changed ? <Button type="submit" disabled={!valid || call.busy}>Save pipeline</Button> : null}
           </BoxFooter>
         ) : null}
-      </Box>
+      </RepositoryConfiguration>
     </form>
   );
 }

@@ -1,12 +1,14 @@
-import { dispositionOf, readReviewResult } from "@fred/contracts";
+import { readConfiguration, dispositionOf, readReviewResult } from "@fred/contracts";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
 import { findingRevision, findingsFor, isPublished, publicationCurrent } from "./findingLifecycle";
 import { acknowledgeFindings, finishResolutions, storeResultFindings, validateResult } from "./jobFindings";
-import { deferRateLimit, failJob, workerSnapshot } from "./jobLifecycle";
+import { deferRateLimit, failJob, scheduleJobNote, workerSnapshot } from "./jobLifecycle";
 import { captureJob } from "./diagnosticCapture";
 import { finishedBy, lastOwner, LEASE_MS, requireLease } from "./lease";
+import { skippedReviewMessage } from "./gitlabMessages";
+import { noteKeys } from "./noteKeys";
 import { recordOutcome, savedResult } from "./reviewOutcomes";
 import { failureReason, reviewCriteria } from "./schema";
 import { requireWorker, workerAuth } from "./workerAuth";
@@ -139,6 +141,10 @@ export const skip = mutation({
     const job = await ownedJob(ctx, args.jobId, args.leaseToken);
     if (job.status !== "running" || job.resultJson !== undefined) throw new Error("only unfinished analysis can be skipped");
     if (await openFindingFromIncompleteReview(ctx, job)) return { skipped: false };
+    if (job.configuration) {
+      const snapshot = readConfiguration(job.configuration);
+      if (snapshot.warning) await scheduleJobNote(ctx, job, noteKeys.jobSkipFallback(job._id), skippedReviewMessage[snapshot.active.review.language]);
+    }
     await ctx.db.patch(job._id, { status: "skipped", criteria: job.previousCriteria, previousCriteria: undefined, completedAt: Date.now() });
     await captureJob(ctx, job, { kind: "skipped", phase: "context", at: Date.now(), reason: "unchanged" });
     return { skipped: true };

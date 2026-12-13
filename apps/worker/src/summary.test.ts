@@ -26,7 +26,7 @@ describe("summary comment", () => {
         "- 🟠 [Missing index](https://gitlab.example/group/app/-/merge_requests/7#note_3) · from an earlier review",
         "- ✅ [~~Local time~~](https://gitlab.example/group/app/-/merge_requests/7#note_5) · fixed",
       ].join("\n"),
-      "<!-- fred-pending-threads -->\n<details>\n<summary>1 finding in full, until the threads are posted</summary>\n\n**Tenant check is skipped** · `src/export.ts:42`\n\nAny user can export.\n\n<sub>Dismiss with `fred dismiss job/1 <reason>`</sub>\n\n</details>\n<!-- /fred-pending-threads -->",
+      "<!-- fred-pending-threads -->\n<details>\n<summary>1 finding in full, until the threads are posted</summary>\n\n<!-- fred-thread:1 -->\n**Tenant check is skipped** · `src/export.ts:42`\n\nAny user can export.\n\n<sub>Dismiss with `fred dismiss job/1 <reason>`</sub>\n<!-- /fred-thread:1 -->\n\n</details>\n<!-- /fred-pending-threads -->",
       "<details>\n<summary>⚪ 1 nit</summary>\n\n**Unused import** · `src/csv.ts:3`\n\nLeft over.\n\n<sub>Dismiss with `fred dismiss job/2 <reason>`</sub>\n\n</details>",
       "<details>\n<summary>1 finding without a diff line</summary>\n\n**Renamed file [draft]** · `old.ts`\n\nAny user can export.\n\n<sub>Dismiss with `fred dismiss job/0 <reason>`</sub>\n\n</details>",
       "Note: No REVIEW.md.",
@@ -36,6 +36,20 @@ describe("summary comment", () => {
     expect(linked).toContain("- 🔴 [Tenant check is skipped](https://gitlab.example/group/app/-/merge_requests/7#note_88)");
     expect(linked).toContain("· fixed\n\n<details>\n<summary>⚪ 1 nit</summary>");
     expect(linkThreads(summary, new Map())).toBe(summary);
+  });
+
+  it("keeps the body only for a rejected anchor alongside a published thread", () => {
+    const findings = [finding({ title: "First", body: "Already posted" }), finding({ title: "Second [old]", body: "No anchor at /diffs#fred-finding-\n/placeholder" })];
+    const summary = summaryBody({
+      mrUrl: "https://gitlab.example/group/app/-/merge_requests/7", baseSha: "4be1f0c7", headSha: "9d3a6c2e", language: "de",
+      findings: findings.map((finding, index) => ({ finding, index, reference: `job/${index}`, threaded: true })), earlier: [], closed: [], hints: [],
+    });
+    const stored = summary.replace("\n/placeholder", "");
+    const linked = linkThreads(stored, new Map([[0, "88"], [1, undefined]]));
+    expect(linked).toContain("#note_88");
+    expect(linked).toContain("\n  No anchor at /diffs#fred-finding-");
+    expect(linked).toContain("Verwerfen mit `fred dismiss job/1");
+    expect(linked).not.toMatch(/Already posted|placeholder|fred-finding-\d|fred-pending-threads|fred-thread:/);
   });
 
   it("keeps oversized instruction lists bounded and path text intact when linking a finding", () => {

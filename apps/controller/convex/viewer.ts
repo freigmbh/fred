@@ -1,4 +1,4 @@
-import { inFlightStatuses } from "@fred/contracts";
+import { inFlightStatuses, readConfiguration } from "@fred/contracts";
 import type { Doc, Id } from "./_generated/dataModel";
 import { query, type QueryCtx } from "./_generated/server";
 import { jobSnapshot } from "./diagnosticCapture";
@@ -40,6 +40,8 @@ async function inFlightRows(ctx: QueryCtx, developerId: Id<"developers">) {
     return {
       jobId: job._id, status: job.status, provider: job.provider, mrIid: job.mrIid, project,
       createdAt: job._creationTime, claimedAt: job.claimedAt ?? null, phase: snapshot?.phase ?? null,
+      stageId: snapshot?.stageId ?? null,
+      stages: job.configuration ? readConfiguration(job.configuration).active.stages.map(({ id }) => id) : null,
       retryAt: job.retryAt ?? null,
       queuedBefore: waits(job) ? queue.filter((other) => waits(other) && other._creationTime < job._creationTime).length : null,
     };

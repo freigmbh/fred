@@ -155,6 +155,7 @@ const readPublished = (job: ClaimedJob) => Effect.gen(function* () {
   const body = notes.find((note) => note.noteId === summary?.noteId)?.body ?? "";
   return { context, notes, assertions: {
     publishedSummary: summary !== undefined, publishedInlineFinding: notes.some((note) => note.inline),
+    targetConfiguration: body.includes("Zählerfehler") && body.includes("Prüfschritte") && body.includes("`counter`") && body.includes("`confirm`"),
     publishedNestedInstructions: body.includes("src/REVIEW.md") && body.includes("src/AGENTS.md"),
   } };
 }).pipe(Effect.mapError((error) => new DevelopmentError({ message: `Cannot read the review back from the local GitLab: ${error.message}` })));

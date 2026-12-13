@@ -28,7 +28,7 @@ export function PipelineRows({ idPrefix, pipeline, data, onChange }: { idPrefix:
   ));
 }
 
-function StageRow({ id, stage, selection, data, onChange }: { id: string; stage: (typeof stages)[number]; selection: Selection; data: Pick<Projects, "catalog" | "fetchedAt">; onChange: (selection: Selection) => void }) {
+export function StageRow({ id, stage, selection, data, onChange, action }: { id: string; action?: React.ReactNode; stage: { label: string; description?: string }; selection: Selection; data: Pick<Projects, "catalog" | "fetchedAt">; onChange: (selection: Selection) => void }) {
   const { catalog } = data;
   const selected = catalog.find((model) => model.id === selection.model);
   const context = `for ${stage.label.toLowerCase()}`;
@@ -37,7 +37,7 @@ function StageRow({ id, stage, selection, data, onChange }: { id: string; stage:
     if (model) onChange({ model: model.id, effort: supportsEffort(model, selection.effort) ? selection.effort : model.defaultEffort });
   }
   return (
-    <Row label={<Label htmlFor={`${id}-model`}>{stage.label}</Label>} sub={stage.description} className={narrowLabel}>
+    <Row label={<Label htmlFor={`${id}-model`}>{stage.label}</Label>} sub={stage.description} action={action} className={narrowLabel}>
       <div className="grid grid-cols-[minmax(0,1fr)_8.5rem] items-center gap-2 sm:flex">
         <ModelPicker id={`${id}-model`} label={`Model ${context}`} value={selection.model} catalog={catalog} onChange={selectModel} footer={<CatalogFooter data={data} />} />
         <NativeSelect id={`${id}-effort`} className="w-full sm:w-40 sm:shrink-0" aria-label={`Effort ${context}`} value={selection.effort} disabled={!selected}

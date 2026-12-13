@@ -10,7 +10,7 @@ import { NativeSelect, NativeSelectOptGroup, NativeSelectOption } from "@/compon
 import { useAdminQuery } from "@/lib/admin";
 import { api } from "@/lib/api";
 import { projectName, projectNamespace } from "@/lib/display";
-import { projectGroups, tokenHealth, type ProjectRow } from "@/lib/projects";
+import { projectGroups, projectHealth, type ProjectRow } from "@/lib/projects";
 import { NewProject, ProjectDetail } from "./project-detail";
 
 type Group = ReturnType<typeof projectGroups<ProjectRow>>[number];
@@ -95,7 +95,7 @@ const selectedMark = <ChevronRightIcon className="ml-auto size-3.5 shrink-0" ari
 // One list row that calls `onSelect` with the project path. Shows the token's health text instead of the namespace when
 // the token needs attention.
 function ProjectItem({ project, now, selected, onSelect }: { project: ProjectRow; now: number; selected: boolean; onSelect: (path: string) => void }) {
-  const health = tokenHealth(project.token, now);
+  const health = projectHealth(project, now);
   const attention = health.tone === "warn" || health.tone === "bad";
   return (
     <Item size="xs" render={<button type="button" />} aria-current={selected ? "true" : undefined} onClick={() => onSelect(project.path)} title={project.path}
@@ -122,7 +122,7 @@ function ProjectPicker({ groups, now, selectedPath, gitlabUrl, onSelect, onConne
       <div className="flex items-center gap-2">
         <NativeSelect aria-label="Project" className="min-w-0 flex-1" value={selectedPath ?? connectValue} onChange={(event) => event.target.value === connectValue ? onConnect() : onSelect(event.target.value)}
           face={selected
-            ? <><Dot tone={tokenHealth(selected.token, now).tone} /><span className="truncate font-medium"><span className="font-normal text-muted-foreground">{projectNamespace(selected.path) ? `${projectNamespace(selected.path)}/` : ""}</span>{projectName(selected.path)}</span></>
+            ? <><Dot tone={projectHealth(selected, now).tone} /><span className="truncate font-medium"><span className="font-normal text-muted-foreground">{projectNamespace(selected.path) ? `${projectNamespace(selected.path)}/` : ""}</span>{projectName(selected.path)}</span></>
             : <span className="text-muted-foreground">Choose a project</span>}>
           {selected ? null : <NativeSelectOption value={connectValue} disabled>Choose a project</NativeSelectOption>}
           {groups.map((group) => (

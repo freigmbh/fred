@@ -1,4 +1,4 @@
-import { defaultStageModels } from "@fred/contracts";
+import { defaultStageModels, repositoryConfiguration, resolveConfiguration } from "@fred/contracts";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -111,5 +111,24 @@ it("keeps the incremental scope until a requested skill or its guide changes", a
     await writeFile(join(root, "guide.md"), "Preserve zero.");
     await writeFile(join(root, "SKILL.md"), "---\nname: counters\n---\nReject nulls.");
     expect((await next()).context.reviewDiff).toEqual(input.fullDiff);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it("rechecks the full MR for a changed prompt file and keeps incremental scope for a language change", async () => {
+  const root = await mkdtemp(join(tmpdir(), "fred-prompt-"));
+  try {
+    const path = join(root, "rules.md");
+    await writeFile(path, "Check the public API.");
+    const settings = resolveConfiguration(repositoryConfiguration.parse({ version: 1,
+      pipeline: { stages: [{ id: "api", type: "detect", prompt: { file: "rules.md" } }] },
+    }), defaultStageModels);
+    const first = await Effect.runPromise(prepareReview(fixtureContext, root, root, settings, undefined));
+    const baseline = await Effect.runPromise(first.criteria());
+    const input = { ...fixtureContext, incremental: true, reviewDiff: [] };
+    settings.review.language = "de";
+    const next = () => Effect.runPromise(prepareReview(input, root, root, settings, baseline));
+    expect((await next()).context.incremental).toBe(true);
+    await writeFile(path, "Check error codes too.");
+    expect((await next()).context.incremental).toBe(false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

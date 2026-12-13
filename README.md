@@ -6,6 +6,8 @@ FRED supports GitLab only, by decision. It builds on GitLab's own model: project
 
 Each GitLab project reviews through its own FRED bot, the bot user of a project access token named `0 FRED`. The admin connects that token on the admin UI's Projects page and chooses the project's review pipeline, any compatible OpenRouter model and effort for each stage, without a worker restart. The controller stores tokens sealed. One `OPENROUTER_API_TOKEN` supplies model access.
 
+Projects can customize severity levels, stages, model selections, skills, prompts and language in [`.fred/config.yaml`](docs/reference.html#configuration). Without this file FRED uses the default detection and validation stages.
+
 FRED reads `REVIEW.md` rules and `AGENTS.md` conventions from the target commit, from the root down to each changed folder. Rules can reference repository skills. The worker records observed usage, saves validated results before publication, and resumes interrupted publication without rerunning analysis.
 
 Configure the stack with `pnpm install`, then `pnpm run setup`. The wizard explains each setting, preserves existing values, and previews local files and controller updates before saving. See [the setup instructions](docs/run-locally.html#setup-wizard).

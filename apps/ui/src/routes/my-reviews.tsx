@@ -93,7 +93,7 @@ function InFlightItem({ job, now, gitlabUrl }: { job: ViewerOverview["inFlight"]
   const detail = job.retryAt != null ? `retry after ${time(job.retryAt)}` : before;
   return (
     <JobItem row={job} gitlabUrl={gitlabUrl} aside={<span className="text-xs text-muted-foreground">{queueElapsed(job, now)} elapsed</span>}>
-      <StageTrack current={queueStep(job)} />
+      <StageTrack current={queueStep(job)} stageId={job.stageId} stages={job.stages} />
       {job.status === "queued" ? (
         <p className="mt-1.5">
           <span className="font-medium">{job.retryAt != null ? "Rate limited" : "Waiting for a worker"}</span>

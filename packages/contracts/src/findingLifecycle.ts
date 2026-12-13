@@ -17,7 +17,6 @@ export function dispositionOf(finding: Pick<Finding, "status" | "disposition">) 
   return finding.disposition ?? (finding.status === "resolved" ? "fixed" : "open");
 }
 
-// Posted, open findings above nit severity: the ones that keep the findings label on the MR.
-export function actionableFindings<T extends Pick<Finding, "status" | "severity" | "disposition">>(findings: readonly T[]) {
-  return findings.filter((finding) => finding.status === "posted" && dispositionOf(finding) === "open" && finding.severity !== "nit");
+export function actionableFindings<T extends Pick<Finding, "status" | "severity" | "disposition" | "level">>(findings: readonly T[]) {
+  return findings.filter((finding) => finding.status === "posted" && dispositionOf(finding) === "open" && (finding.level?.actionable ?? finding.severity !== "nit"));
 }

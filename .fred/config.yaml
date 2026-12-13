@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=./config.schema.json
+version: 1
+review:
+  language: en
+  verbosity: normal
+  severities: fred:default
+pipeline:
+  stages:
+    - id: detect
+      type: detect
+      model: fred:default
+      effort: fred:default
+      prompt: fred:default
+      skills: []
+    - id: validate
+      type: validate
+      model: fred:default
+      effort: fred:default
+      prompt: fred:default
+      skills: []

@@ -1,4 +1,4 @@
-import { actionableFindings, decisionReference, dispositionOf, effectKeys, publicationMarker, reviewLabels, reviewResult, stage2Output, summaryMarkerKey, verdict, type Candidate, type Finding, type PublicationEffect, type Stage2Output } from "@fred/contracts";
+import { inherit, type ResolvedConfiguration, type ConfigurationSnapshot, type ConfiguredStage, type ReviewLanguage, actionableFindings, decisionReference, dispositionOf, effectKeys, publicationMarker, reviewLabels, reviewResult, stage2Output, summaryMarkerKey, verdict, type Candidate, type Finding, type PublicationEffect, type Stage2Output } from "@fred/contracts";
 import { Effect } from "effect";
 import { z } from "zod";
 import type { PreviousFinding } from "./controller";
@@ -8,6 +8,9 @@ import { positionFor, type ReviewContext } from "./reviewInput";
 import { previousSummaryNote, summaryBody, threadBody } from "./summary";
 
 type ResultInput = {
+  review?: ResolvedConfiguration["review"];
+  pipeline?: ConfiguredStage[];
+  snapshot?: ConfigurationSnapshot | undefined;
   jobId: string;
   candidates: Candidate[];
   validation: Stage2Output;
@@ -59,8 +62,12 @@ export const validateVerdicts = (candidates: Candidate[], validation: Stage2Outp
   catch: (cause) => new ParseError({ message: cause instanceof Error ? cause.message : "Invalid validator relationships" }),
 });
 
-const decisionBody = (decision: Stage2Output["findingDecisions"][number], reference: string, headSha: string) => {
+const decisionBody = (decision: Stage2Output["findingDecisions"][number], reference: string, headSha: string, language: ReviewLanguage) => {
   const evidence = decision.reason.split(/\r?\n/).map((line) => `> ${line}`).join("\n");
+  if (language === "de") {
+    const fixed = decision.disposition === "fixed";
+    return `${fixed ? `Behoben in ${headSha}.` : "Zurückgezogen."}\n\n${evidence}\n\nEntscheidung: \`${reference}\`.${fixed ? "" : ` Rückgängig mit \`fred undo ${reference} <Grund>\`.`}`;
+  }
   const verdict = decision.disposition === "fixed" ? `Fixed in ${headSha}.` : "Retracted.";
   const undo = decision.disposition === "retracted" ? ` Undo with \`fred undo ${reference} <reason>\`.` : "";
   return `${verdict}\n\n${evidence}\n\nDecision: \`${reference}\`.${undo}`;
@@ -76,28 +83,33 @@ const earlierFindingUrl = (item: PreviousFinding, context: ReviewContext, botUse
 
 export const buildResult = (input: ResultInput) => Effect.gen(function* () {
   yield* validateVerdicts(input.candidates, input.validation, input.previous);
+  const language = input.review?.language ?? "en";
+  const levels = input.review?.severities ?? inherit;
+  const definitions = levels === inherit ? [] : levels.map((definition, rank) => ({ ...definition, rank }));
   const findings = input.candidates.map((candidate, index): Finding => {
+    const level = definitions.find(({ id }) => id === candidate.severity);
+    const rated = level ? { ...candidate, level } : candidate;
     const verdict = input.validation.verdicts.find((verdict) => verdict.index === index)!;
-    return verdict.verdict === "accepted" ? { ...candidate, status: "pending", disposition: "open" } : { ...candidate, status: verdict.verdict, rejectReason: verdict.reason };
+    return verdict.verdict === "accepted" ? { ...rated, status: "pending", disposition: "open" } : { ...rated, status: verdict.verdict, rejectReason: verdict.reason };
   });
   const accepted = findings.flatMap((finding, index) => {
     if (finding.status !== "pending") return [];
-    const position = finding.severity === "nit" ? undefined : positionFor(input.context, finding.file, finding.line, finding.oldLine);
+    const position = (finding.level?.inline ?? finding.severity !== "nit") ? positionFor(input.context, finding.file, finding.line, finding.oldLine) : undefined;
     return [{ finding, index, reference: `${input.jobId}/${index}`, position }];
   });
   const threads = accepted.flatMap(({ finding, index, reference, position }): PublicationEffect[] =>
-    position ? [{ key: effectKeys.finding(index), kind: "finding", findingIndex: index, body: threadBody(finding, reference), position }] : []);
+    position ? [{ key: effectKeys.finding(index), kind: "finding", findingIndex: index, body: threadBody(finding, reference, language), position }] : []);
   const headSha = input.context.diffRefs.head_sha;
   const decisions = input.validation.findingDecisions.map((decision) => {
     const previous = input.previous.find((item) => item._id === decision.findingId)!;
     return { ...decision, expectedDecisionId: previous.decisionId ?? null, previous,
-      body: decisionBody(decision, decisionReference(input.jobId, decision.findingId), headSha) };
+      body: decisionBody(decision, decisionReference(input.jobId, decision.findingId), headSha, language) };
   });
   const earlier = actionableFindings(input.previous.filter((item) => !decisions.some((decision) => decision.findingId === item._id)));
   const summary = summaryBody({
-    mrUrl: input.context.mrUrl, baseSha: input.context.reviewBaseSha, headSha,
+    language, pipeline: input.pipeline, snapshot: input.snapshot, mrUrl: input.context.mrUrl, baseSha: input.context.reviewBaseSha, headSha,
     findings: accepted.map(({ finding, index, reference, position }) => ({ finding, index, reference, threaded: position !== undefined })),
-    earlier: earlier.map((item) => ({ severity: item.severity, title: item.title, url: earlierFindingUrl(item, input.context, input.botUserIds) })),
+    earlier: earlier.map((item) => ({ severity: item.severity, level: item.level, title: item.title, url: earlierFindingUrl(item, input.context, input.botUserIds) })),
     closed: decisions.map(({ previous, disposition, body }) => ({ title: previous.title, disposition, url: earlierFindingUrl(previous, input.context, input.botUserIds),
       ...(previous.discussionId ? {} : { detail: body }) })),
     hints: [...new Set(input.hints)],
@@ -110,7 +122,7 @@ export const buildResult = (input: ResultInput) => Effect.gen(function* () {
     if (previous.discussionId) effects.push({ key: effectKeys.resolve(findingId), kind: "resolve", findingId, discussionId: previous.discussionId, body });
   }
   const findingDecisions = decisions.map(({ findingId, disposition, reason, expectedDecisionId }) => ({ findingId, disposition, reason, expectedDecisionId }));
-  const hasFindings = earlier.length > 0 || accepted.some(({ finding }) => finding.severity !== "nit");
+  const hasFindings = earlier.length > 0 || accepted.some(({ finding }) => finding.level?.actionable ?? finding.severity !== "nit");
   effects.push({ key: effectKeys.label, kind: "label", label: hasFindings ? reviewLabels.findings : reviewLabels.clean, removeLabel: hasFindings ? reviewLabels.clean : reviewLabels.findings });
   const target = { branch: input.context.targetBranch, baseSha: input.context.diffRefs.base_sha, startSha: input.context.diffRefs.start_sha };
   return yield* Effect.try({ try: () => reviewResult.parse({ target, findings, findingDecisions, effects }), catch: (cause) => new ParseError({ message: "Invalid publication result", cause }) });

@@ -3,7 +3,7 @@ import { Effect } from "effect";
 import type { ClaimedJob, JobControl } from "./controller";
 import { Diagnostics } from "./diagnostics/recorder";
 import type { GitLabReview } from "./gitlab";
-import { linkThreads, withLocation } from "./summary";
+import { linkThreads } from "./summary";
 
 const publishEffect = (gitlab: ReturnType<GitLabReview["forTarget"]>, effect: PublicationEffect, marker: string) => Effect.gen(function* () {
   yield* gitlab.ensureLabels();
@@ -17,11 +17,11 @@ const publishEffect = (gitlab: ReturnType<GitLabReview["forTarget"]>, effect: Pu
       const { position } = effect;
       const thread = yield* gitlab.publishDiscussion({ marker, body: effect.body, ...(position ? { position } : {}) }).pipe(
         Effect.catchTag("GitLabError", (error) => error.status === 400 && position !== undefined
-          ? gitlab.publishDiscussion({ marker, body: withLocation(effect.body, { file: position.newPath, line: position.newLine, oldLine: position.oldLine }) })
+          ? Effect.succeed(undefined)
           : Effect.fail(error)),
       );
-      discussionId = thread.discussionId;
-      noteId = thread.noteId;
+      discussionId = thread?.discussionId;
+      noteId = thread?.noteId;
       break;
     }
     case "resolve":
@@ -39,9 +39,8 @@ export const publishResult = (job: ClaimedJob, result: ReviewResult, control: Jo
   const publication = gitlab.forTarget(result.target);
   const acknowledged = new Map(job.publicationAcks.map((ack) => [ack.key, ack.noteId]));
   let summaryNoteId: string | undefined;
-  const threadNotes = new Map<number, string>();
+  const threadNotes = new Map<number, string | undefined>();
   const published = (effect: PublicationEffect, noteId: string | undefined) => {
-    if (noteId === undefined) return;
     if (effect.kind === "summary") summaryNoteId = noteId;
     if (effect.kind === "finding") threadNotes.set(effect.findingIndex, noteId);
   };

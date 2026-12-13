@@ -1,4 +1,4 @@
-import { stage1Output, type stageModels } from "@fred/contracts";
+import { defaultConfiguration, inherit, resolveConfiguration, stage1Output, type ProjectModels, type ResolvedConfiguration } from "@fred/contracts";
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
 import { z } from "zod";
@@ -11,15 +11,22 @@ import { validationToolSchema } from "./result";
 import type { ReviewContext } from "./reviewInput";
 import { openWorkspace, type Workspace } from "./sandbox/workspace";
 
-const builtIn = JSON.stringify([systemPrompt, reviewPrompts, z.toJSONSchema(stage1Output), z.toJSONSchema(validationToolSchema)]);
-type Selections = z.infer<typeof stageModels>;
+const { detectionSteps, validationSteps, severityLevels, ...shared } = reviewPrompts;
+const builtIn = JSON.stringify([systemPrompt, shared, z.toJSONSchema(validationToolSchema)]);
+type Selections = ResolvedConfiguration;
 
 const snapshot = (workspace: Workspace, selections: Selections, baseSha: string, previous?: ClaimedJob["criteria"]) => Effect.gen(function* () {
   const skills = [...new Set([...(previous?.skills ?? []), ...workspace.skills.requested])].sort();
   const guides = [...new Set([...(previous?.guides ?? []), ...workspace.instructions.guides])].sort();
-  const { detect, validate } = selections;
+  const stages = yield* Effect.forEach(selections.stages, (item) => Effect.gen(function* () {
+    const prompt = item.prompt === inherit ? (item.type === "detect" ? detectionSteps : validationSteps) : "text" in item.prompt ? item.prompt.text : yield* workspace.target.read(item.prompt.file);
+    return [item.id, item.type, item.model, item.effort, prompt, item.skills.map((name) => [name, workspace.skills.fingerprint(name)])];
+  }));
+  const levels = selections.review.severities;
   const hash = createHash("sha256").update(builtIn).update(JSON.stringify([
-    detect.model, detect.effort, validate.model, validate.effort, workspace.instructions.criteriaSha,
+    stages, selections.stages.some((stage) => stage.type === "validate") ? null : selections.reassessment,
+    levels === inherit ? [severityLevels, z.toJSONSchema(stage1Output)] : levels.map(({ id, description }) => [id, description]),
+    workspace.instructions.criteriaSha,
   ]));
   for (const name of skills) hash.update(JSON.stringify(["skill", name, workspace.skills.fingerprint(name)]));
   for (const path of guides) {
@@ -29,7 +36,8 @@ const snapshot = (workspace: Workspace, selections: Selections, baseSha: string,
   return { fingerprint: hash.digest("hex"), baseSha, skills, guides };
 });
 
-export const prepareReview = (input: ReviewContext, head: string, target: string, selections: Selections, previous: ClaimedJob["criteria"]) => Effect.gen(function* () {
+export const prepareReview = (input: ReviewContext, head: string, target: string, settings: Selections | ProjectModels, previous: ClaimedJob["criteria"]) => Effect.gen(function* () {
+  const selections = "stages" in settings ? settings : resolveConfiguration(defaultConfiguration, settings);
   const baseSha = input.diffRefs.base_sha;
   const catalog = makeDiffCatalog(input);
   const workspace = yield* openWorkspace(head, target, catalog.entries);

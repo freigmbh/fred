@@ -1,5 +1,5 @@
 import { none, sentenceStart } from "./format";
-import type { FailureKind, FinishedStatus, JobStatus, Review, Severity, StageModels } from "./api";
+import type { FindingCounts, FailureKind, FinishedStatus, JobStatus, Review, Severity, StageModels } from "./api";
 
 // How a status word reads: ok in green, warn in amber, bad in Bordeaux, off in faint gray.
 export type Tone = "ok" | "warn" | "bad" | "off";
@@ -50,10 +50,8 @@ export function reasonSentence(reason: string) {
   return reasonSentences[reason] ?? reasonText(reason);
 }
 
-// "2 blocking · 1 nit": each severity with its count, zero counts left out. No-break spaces keep a count with its word and
-// a separator with the segment after it, so a line never ends on "·". Empty when every count is zero.
-export function findingsText(counts: Record<Severity, number>) {
-  return severities.filter((severity) => counts[severity] > 0).map((severity) => `${counts[severity]}\u00a0${severityLabel[severity]}`).join(" ·\u00a0");
+export function postedCount(counts: FindingCounts) {
+  return counts.blocking + counts.should_fix + counts.nit + (counts.custom?.reduce((total, item) => total + item.count, 0) ?? 0);
 }
 
 // A commit SHA cut short: 8 characters in tables, 12 in detail blocks.

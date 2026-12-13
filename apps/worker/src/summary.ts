@@ -1,47 +1,70 @@
-import { effectKeys, publicationMarkerPrefix, type Finding } from "@fred/contracts";
+import { fallbackNotice, effectKeys, publicationMarkerPrefix, type Finding, type ConfiguredStage, type ReviewLanguage, type ConfigurationSnapshot } from "@fred/contracts";
+import { germanHint } from "./german";
 import type { InstructionSummary } from "./instructions";
 
-type Severity = Finding["severity"];
+type Rated = Pick<Finding, "severity" | "level">;
 type Located = Pick<Finding, "file" | "line" | "oldLine">;
 
-const marks = { blocking: "🔴", should_fix: "🟠", nit: "⚪" } satisfies Record<Severity, string>;
-const names = { blocking: "Blocking", should_fix: "Should fix", nit: "Nit" } satisfies Record<Severity, string>;
-const rank = { blocking: 0, should_fix: 1, nit: 2 } satisfies Record<Severity, number>;
+function presentation({ severity, level }: Rated, de: boolean) {
+  if (level) return { rank: level.rank, name: oneLine(level.name).replace(/[&<>@*_~`#[\]\\|]/g, (char) => `&#${char.charCodeAt(0)};`), mark: level.actionable ? "🔴" : "⚪" };
+  if (severity === "blocking") return { rank: 0, name: de ? "Blockierend" : "Blocking", mark: "🔴" };
+  if (severity === "should_fix") return { rank: 1, name: de ? "Korrekturbedarf" : "Should fix", mark: "🟠" };
+  return { rank: 2, name: de ? "Hinweis" : "Nit", mark: "⚪" };
+}
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 const oneLine = (title: string) => title.replace(/\s+/g, " ").trim();
 // A title as link text: brackets and backslashes cannot end the link early.
 const linkText = (title: string) => oneLine(title).replace(/[\\[\]]/g, "\\$&");
-const dismissHint = (reference: string) => `<sub>Dismiss with \`fred dismiss ${reference} <reason>\`</sub>`;
+const dismissHint = (reference: string, de: boolean) => de ? `<sub>Verwerfen mit \`fred dismiss ${reference} <Grund>\`</sub>` : `<sub>Dismiss with \`fred dismiss ${reference} <reason>\`</sub>`;
 const collapsed = (heading: string, entries: string[]) => `<details>\n<summary>${heading}</summary>\n\n${entries.join("\n\n---\n\n")}\n\n</details>`;
 
 // Where a finding points, as readers see it: `file:line`, `file:old:line` for a deleted line, or the file alone.
 export const locationLabel = ({ file, line, oldLine }: Located) => `\`${`${file}${line ? `:${line}` : oldLine ? `:old:${oldLine}` : ""}`.replaceAll("`", "")}\``;
 
 // The body of a finding's own thread. GitLab shows the file and line of a thread on the diff itself.
-export const threadBody = (finding: Finding, reference: string) =>
-  `${marks[finding.severity]} **${names[finding.severity]} · ${oneLine(finding.title)}**\n\n${finding.body}\n\n${dismissHint(reference)}`;
-// Names the location in a thread body, for a thread GitLab could not anchor on the diff.
-export const withLocation = (body: string, location: Located) => `${locationLabel(location)}\n\n${body}`;
-
+export function threadBody(finding: Finding, reference: string, language: ReviewLanguage = "en") {
+  const de = language === "de";
+  const { mark, name } = presentation(finding, de);
+  return `${mark} **${name} · ${oneLine(finding.title)}**\n\n${finding.body}\n\n${dismissHint(reference, de)}`;
+}
 // A finding as the summary carries it in full.
-const detail = (finding: Finding, reference: string) => `**${oneLine(finding.title)}** · ${locationLabel(finding)}\n\n${finding.body}\n\n${dismissHint(reference)}`;
+const detail = (finding: Finding, reference: string, de: boolean) => `**${oneLine(finding.title)}** · ${locationLabel(finding)}\n\n${finding.body}\n\n${dismissHint(reference, de)}`;
 
 // The summary links a new thread before that thread exists, and carries its text between these markers until then.
 // Until `linkThreads` runs, each link opens the MR's changes.
 const pendingThread = (index: number) => `/diffs#fred-finding-${index}`;
-const pendingThreadLink = /\/diffs#fred-finding-(\d+)\)/g;
+const pendingThreadLink = /\[((?:\\.|[^\]\\\n])*)\]\((https?:\/\/[^\s]+?)\/diffs#fred-finding-(\d+)\)/g;
 const pendingText = { start: "<!-- fred-pending-threads -->", end: "<!-- /fred-pending-threads -->" };
 
-// Points each summary link of a finding at its published thread note. Once every finding is linked, the text the
-// summary carried for them goes. A summary without such links comes back unchanged.
-export const linkThreads = (summary: string, noteIds: ReadonlyMap<number, string>) => {
-  const linked = summary.replace(pendingThreadLink, (pending, index: string) => { const noteId = noteIds.get(Number(index)); return noteId ? `#note_${noteId})` : pending; });
-  const start = linked.indexOf(pendingText.start);
-  const end = linked.indexOf(pendingText.end, start);
-  if (start < 0 || end < 0 || linked.search(pendingThreadLink) >= 0) return linked;
-  return `${linked.slice(0, start)}${linked.slice(end + pendingText.end.length).replace(/^\n+/, "")}`;
-};
+const pendingDetail = /<!-- fred-thread:(\d+) -->\n([\s\S]*?)\n<!-- \/fred-thread:\1 -->/g;
+
+export function linkThreads(summary: string, noteIds: ReadonlyMap<number, string | undefined>) {
+  const start = summary.indexOf(pendingText.start);
+  const end = summary.indexOf(pendingText.end, start);
+  const pending = start >= 0 && end > start;
+  const stored = new Map<number, string>();
+  if (pending) {
+    for (const match of summary.slice(start, end).matchAll(pendingDetail)) stored.set(Number(match[1]), match[2]!);
+  }
+  const entries = pending ? summary.slice(0, start) : summary;
+  let unresolved = false;
+  const linked = entries.replace(pendingThreadLink, (link, title: string, url: string, key: string, offset: number) => {
+    const index = Number(key);
+    const id = noteIds.get(index);
+    if (id) return `[${title}](${url}#note_${id})`;
+    const body = stored.get(index);
+    if (!noteIds.has(index) || !body) {
+      unresolved = true;
+      return link;
+    }
+    const line = entries.lastIndexOf("\n", offset) + 1;
+    return entries.startsWith("- ", line) ? body.replaceAll("\n", "\n  ") : body;
+  });
+  if (!pending) return linked;
+  if (unresolved) return linked + summary.slice(start);
+  return linked + summary.slice(end + pendingText.end.length).replace(/^\n+/, "");
+}
 
 // The key inside a hidden publication marker, or undefined for text without one.
 const markerKeyIn = (body: string) => {
@@ -58,13 +81,15 @@ export const previousSummaryNote = (notes: { id: number; body: string; author: {
   })?.id;
 
 export type SummaryInput = {
+  language?: ReviewLanguage;
+  pipeline?: ConfiguredStage[] | undefined;
+  snapshot?: ConfigurationSnapshot | undefined;
   mrUrl: string;
   baseSha: string;
   headSha: string;
   // Every accepted finding of this review. `threaded` findings get their own thread, which replaces their text here once it exists.
   findings: { index: number; finding: Finding; reference: string; threaded: boolean }[];
-  // Open blocking and should-fix findings of earlier reviews.
-  earlier: { severity: Severity; title: string; url: string }[];
+  earlier: (Rated & { title: string; url: string })[];
   // Earlier findings this review fixed or retracted. `detail` is the decision text of a finding without a thread to reply in.
   closed: { title: string; url: string; disposition: "fixed" | "retracted"; detail?: string }[];
   hints: string[];
@@ -76,7 +101,7 @@ export type SummaryInput = {
 const instructionLabel = (text: string) => "`" + JSON.stringify(text).slice(1, -1).replace(/[`#<>\u2028\u2029]/g, (char) =>
   `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`) + "`";
 
-function instructionPaths(paths: string[]) {
+function instructionPaths(paths: string[], de: boolean) {
   const labels: string[] = [];
   let remaining = 16 * 1024;
   for (const path of paths) {
@@ -86,64 +111,98 @@ function instructionPaths(paths: string[]) {
     labels.push(label);
   }
   const omitted = paths.length - labels.length;
-  if (omitted) labels.push(`… ${omitted} more`);
+  if (omitted) labels.push(`… ${omitted} ${de ? "weitere" : "more"}`);
   return labels.join(", ");
 }
 
-function applicableInstructions({ branch, sha, inline, deferred, unreadable }: NonNullable<SummaryInput["instructions"]>) {
+function applicableInstructions({ branch, sha, inline, deferred, unreadable }: NonNullable<SummaryInput["instructions"]>, de: boolean) {
   const lines = [
-    `Target ${instructionLabel(branch)} at ${instructionLabel(sha.slice(0, 8))}. Instruction changes take effect after merging.`,
-    ...(inline.length ? [`Included in both prompts: ${instructionPaths(inline)}`] : []),
-    ...(deferred.length ? [`Available on demand: ${instructionPaths(deferred)}`] : []),
-    ...(unreadable.length ? [`FRED could not read these files and skipped them: ${instructionPaths(unreadable)}`] : []),
-    ...(!inline.length && !deferred.length && !unreadable.length ? ["No applicable instruction files. FRED used its defaults."] : []),
+    `${de ? "Ziel" : "Target"} ${instructionLabel(branch)} · ${instructionLabel(sha.slice(0, 8))}. ${de ? "Regeländerungen gelten nach dem Merge." : "Instruction changes take effect after merging."}`,
+    ...(inline.length ? [`${de ? "In allen Schritten" : "Included in all stages"}: ${instructionPaths(inline, de)}`] : []),
+    ...(deferred.length ? [`${de ? "Bei Bedarf" : "Available on demand"}: ${instructionPaths(deferred, de)}`] : []),
+    ...(unreadable.length ? [`${de ? "Nicht lesbar" : "Unreadable files skipped"}: ${instructionPaths(unreadable, de)}`] : []),
+    ...(!inline.length && !deferred.length && !unreadable.length ? [de ? "Keine Regeln gefunden. FRED nutzt die Standardregeln." : "No applicable instruction files. FRED used its defaults."] : []),
   ];
-  return collapsed("Applicable instructions", [lines.join("\n\n")]);
+  return collapsed(de ? "Angewandte Regeln" : "Applicable instructions", [lines.join("\n\n")]);
 }
 
-// The summary comment: one line of counts, one link per open finding, and collapsed text for what has no thread yet.
+function pipelineDetails(stages: ConfiguredStage[], de: boolean) {
+  const rows = stages.map(({ id, model, effort }) => `- ✓ \`${id}\` · \`${model}\` · ${effort}`);
+  if (!stages.some(({ type, id }) => type === "validate" && id !== "fred-reassess")) {
+    rows.push(de ? "- Validierung deaktiviert" : "- Validation disabled");
+  }
+  return collapsed(de ? "Prüfschritte" : "Review pipeline", [rows.join("\n")]);
+}
+
+function heading(item: Rated, count: number, de: boolean) {
+  const { mark, name } = presentation(item, de);
+  const label = item.level || de ? name : name.toLowerCase();
+  const word = !item.level && item.severity === "nit" && count > 1 ? de ? "Hinweise" : "nits" : label;
+  return `${mark} ${count} ${word}`;
+}
+
 export function summaryBody(input: SummaryInput) {
-  const open = (severity: Severity) => input.findings.filter(({ finding }) => finding.severity === severity).length + input.earlier.filter((item) => item.severity === severity).length;
-  const closed = (disposition: SummaryInput["closed"][number]["disposition"]) => input.closed.filter((item) => item.disposition === disposition).length;
-  const openCounts = [
-    open("blocking") ? `${marks.blocking} ${open("blocking")} blocking` : undefined,
-    open("should_fix") ? `${marks.should_fix} ${open("should_fix")} should fix` : undefined,
-    open("nit") ? `${marks.nit} ${plural(open("nit"), "nit")}` : undefined,
-  ].filter((count) => count !== undefined);
-  const counts = [
-    ...(openCounts.length ? openCounts : ["✅ no findings"]),
-    ...(closed("fixed") ? [`✅ ${closed("fixed")} fixed`] : []),
-    ...(closed("retracted") ? [`↩️ ${closed("retracted")} retracted`] : []),
-  ];
-
-  const actionable = input.findings.filter(({ finding }) => finding.severity !== "nit");
-  const threaded = actionable.filter((item) => item.threaded);
-  const unthreaded = actionable.filter((item) => !item.threaded);
-  const nits = input.findings.filter(({ finding }) => finding.severity === "nit");
+  const de = input.language === "de";
+  const groups = new Map<string, { item: Rated; count: number }>();
+  const rank = (item: Rated) => presentation(item, de).rank;
+  for (const item of [...input.findings.map(({ finding }) => finding), ...input.earlier]) {
+    const key = JSON.stringify([item.severity, item.level?.name, item.level?.actionable]);
+    groups.set(key, { item, count: (groups.get(key)?.count ?? 0) + 1 });
+  }
+  const counts = [...groups.values()].sort((a, b) => rank(a.item) - rank(b.item)).map(({ item, count }) => heading(item, count, de));
+  if (!counts.length) counts.push(de ? "✅ keine Befunde" : "✅ no findings");
+  const words = de ? { fixed: "behoben", retracted: "zurückgezogen" } : { fixed: "fixed", retracted: "retracted" };
+  for (const status of ["fixed", "retracted"] as const) {
+    const count = input.closed.filter((item) => item.disposition === status).length;
+    if (count) counts.push(`${status === "fixed" ? "✅" : "↩️"} ${count} ${words[status]}`);
+  }
+  const sorted = [...input.findings].sort((a, b) => rank(a.finding) - rank(b.finding));
+  const threaded = sorted.filter((item) => item.threaded);
+  const unthreaded = sorted.filter((item) => !item.threaded && !item.finding.level && item.finding.severity !== "nit");
+  const nits = sorted.filter(({ finding }) => !finding.level && finding.severity === "nit");
   const openEntries = [
-    ...actionable.map(({ index, finding, threaded: linked }) => ({ severity: finding.severity, line: linked
-      ? `[${linkText(finding.title)}](${input.mrUrl}${pendingThread(index)})`
-      : `${linkText(finding.title)} · ${locationLabel(finding)}` })),
-    ...input.earlier.map((item) => ({ severity: item.severity, line: `[${linkText(item.title)}](${item.url}) · from an earlier review` })),
-  ].sort((a, b) => rank[a.severity] - rank[b.severity]).map(({ severity, line }) => `- ${marks[severity]} ${line}`);
-  const closedEntries = input.closed.map((item) => `- ${item.disposition === "fixed" ? "✅" : "↩️"} [~~${linkText(item.title)}~~](${item.url}) · ${item.disposition}`);
+    ...sorted.flatMap(({ index, finding, threaded: linked, reference }) => {
+      const shown = presentation(finding, de);
+      const label = finding.level ? `${shown.name} · ` : "";
+      if (linked) {
+        const link = `[${linkText(finding.title)}](${input.mrUrl}${pendingThread(index)})`;
+        return [{ item: finding, line: finding.level?.collapsed ? collapsed(`${shown.mark} ${shown.name}`, [link]) : `- ${shown.mark} ${label}${link}` }];
+      }
+      if (!finding.level) return finding.severity === "nit" ? [] : [{ item: finding, line: `- ${shown.mark} ${linkText(finding.title)} · ${locationLabel(finding)}` }];
+      const body = detail(finding, reference, de);
+      const title = `${shown.mark} ${shown.name}`;
+      return [{ item: finding, line: finding.level.collapsed ? collapsed(title, [body]) : `**${title}**\n\n${body}` }];
+    }),
+    ...input.earlier.map((item) => {
+      const { name, mark } = presentation(item, de);
+      const link = `[${linkText(item.title)}](${item.url}) · ${de ? "aus früherer Prüfung" : "from an earlier review"}`;
+      return { item, line: item.level?.collapsed ? collapsed(`${mark} ${name}`, [link]) : `- ${mark} ${item.level ? name + " · " : ""}${link}` };
+    }),
+  ].sort((a, b) => rank(a.item) - rank(b.item)).map(({ line }) => line);
+  const closedEntries = input.closed.map((item) => `- ${item.disposition === "fixed" ? "✅" : "↩️"} [~~${linkText(item.title)}~~](${item.url}) · ${words[item.disposition]}`);
+  const entries = [...openEntries, ...closedEntries].map((line, index, list) =>
+    index === 0 || (line.startsWith("- ") && list[index - 1]!.startsWith("- ")) ? line : "\n" + line);
   const closedDetails = input.closed.flatMap((item) => item.detail ? [`**${oneLine(item.title)}**\n\n${item.detail}`] : []);
-  const details = (items: typeof input.findings) => items.map(({ finding, reference }) => detail(finding, reference));
-
+  const details = (items: typeof input.findings) => items.map(({ finding, reference }) => detail(finding, reference, de));
   const footer = [
-    `Reviewed \`${input.baseSha.slice(0, 8)}..${input.headSha.slice(0, 8)}\``,
-    ...(input.previousSummaryNoteId === undefined ? [] : [`[Previous review](${input.mrUrl}#note_${input.previousSummaryNoteId})`]),
+    `${de ? "Geprüft" : "Reviewed"} \`${input.baseSha.slice(0, 8)}..${input.headSha.slice(0, 8)}\``,
+    ...(input.previousSummaryNoteId === undefined ? [] : [`[${de ? "Vorherige Prüfung" : "Previous review"}](${input.mrUrl}#note_${input.previousSummaryNoteId})`]),
     ...(input.fredVersion ? [`FRED ${input.fredVersion}`] : []),
   ];
+  const pendingDetails = threaded.map(({ index, finding, reference }) =>
+    `<!-- fred-thread:${index} -->\n${detail(finding, reference, de)}\n<!-- /fred-thread:${index} -->`);
+  const pending = de ? `${threaded.length} Befunde bis zur Veröffentlichung` : `${plural(threaded.length, "finding")} in full, until the threads are posted`;
   return [
-    `**FRED review** · ${counts.join(" · ")}`,
-    ...(openEntries.length || closedEntries.length ? [[...openEntries, ...closedEntries].join("\n")] : []),
-    ...(threaded.length ? [`${pendingText.start}\n${collapsed(`${plural(threaded.length, "finding")} in full, until the threads are posted`, details(threaded))}\n${pendingText.end}`] : []),
-    ...(nits.length ? [collapsed(`${marks.nit} ${plural(nits.length, "nit")}`, details(nits))] : []),
-    ...(unthreaded.length ? [collapsed(`${plural(unthreaded.length, "finding")} without a diff line`, details(unthreaded))] : []),
-    ...(closedDetails.length ? [collapsed(`${plural(closedDetails.length, "earlier finding")} closed`, closedDetails)] : []),
-    ...(input.instructions ? [applicableInstructions(input.instructions)] : []),
-    ...input.hints.map((hint) => `Note: ${hint}`),
+    ...(input.snapshot?.warning ? [fallbackNotice(input.snapshot)] : []),
+    `**${de ? "FRED-Prüfung" : "FRED review"}** · ${counts.join(" · ")}`,
+    ...(entries.length ? [entries.join("\n")] : []),
+    ...(threaded.length ? [`${pendingText.start}\n${collapsed(pending, pendingDetails)}\n${pendingText.end}`] : []),
+    ...(nits.length ? [collapsed(heading(nits[0]!.finding, nits.length, de), details(nits))] : []),
+    ...(unthreaded.length ? [collapsed(de ? `${unthreaded.length} Befunde ohne Diff-Zeile` : `${plural(unthreaded.length, "finding")} without a diff line`, details(unthreaded))] : []),
+    ...(closedDetails.length ? [collapsed(de ? `${closedDetails.length} frühere Befunde geschlossen` : `${plural(closedDetails.length, "earlier finding")} closed`, closedDetails)] : []),
+    ...(input.pipeline ? [pipelineDetails(input.pipeline, de)] : []),
+    ...(input.instructions ? [applicableInstructions(input.instructions, de)] : []),
+    ...input.hints.map((hint) => `${de ? "Hinweis" : "Note"}: ${de ? germanHint(hint) : hint}`),
     `<sub>${footer.join(" · ")}</sub>`,
   ].join("\n\n");
 }

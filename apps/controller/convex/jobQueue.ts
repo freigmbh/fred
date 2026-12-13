@@ -7,6 +7,7 @@ import { claimCommand, commandMetadata, queuedCommands } from "./findingCommands
 import { grantLease, LEASE_MS, leaseLive } from "./lease";
 import { claimedMetadata, denyReview, endedAt, expireAnalysis, failJob, jobsWithStatus } from "./jobLifecycle";
 import { mrBusy } from "./mrWork";
+import { recheckConfiguration } from "./repositoryConfig";
 import { checkPolicy } from "./policyInput";
 import { unconnectedProject } from "./projectTokens";
 import { provider } from "./schema";
@@ -94,9 +95,15 @@ async function claimNext(ctx: MutationCtx, workerId: string) {
       await failJob(ctx, job, "error", unconnectedProject);
       continue;
     }
+    const configuration = newAnalysis ? await recheckConfiguration(ctx, job) : {};
+    if (configuration === null) {
+      await failJob(ctx, job, "error", "No permitted review configuration is available");
+      continue;
+    }
     const baseline = newAnalysis ? await lastReviewed(ctx, job) : undefined;
     const claim = {
       ...grantLease(job, workerId, now),
+      ...configuration,
       ...(job.status === "queued" ? { status: newAnalysis ? "running" as const : "publishing" as const } : {}),
       ...(newAnalysis ? { claimedAt: now, ...(baseline && { previousReviewedSha: baseline.headSha, previousCriteria: baseline.criteria }) } : {}),
     };

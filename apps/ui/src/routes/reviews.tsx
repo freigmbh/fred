@@ -315,6 +315,13 @@ function RunTime({ row }: { row: Row }) {
 
 // Every model that touched the job, inline with its vendor mark. The title carries the stage selections with their effort.
 function Models({ row }: { row: Row }) {
+  if (row.pipeline) return (
+    <span className="flex flex-col gap-0.5 text-muted-foreground">
+      {row.pipeline.map((stage) => <span key={stage.id} className="inline-flex items-center gap-1.5" title={`${stage.effort} effort`}>
+        <ModelMark model={stage.model} /><span className="text-xs text-faint [overflow-wrap:anywhere]">{stage.id}</span>
+      </span>)}
+    </span>
+  );
   const title = row.stageModels ? stageModelsText(row.stageModels) : row.models.join("\n");
   if (row.models.length === 0) return <span className="text-muted-foreground">{none}</span>;
   const split = row.stageModels && row.stageModels.detect.model !== row.stageModels.validate.model ? row.stageModels : null;

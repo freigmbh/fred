@@ -47,8 +47,18 @@ export function tokenHealth(token: ProjectRow["token"], now: number) {
 
 // The project list's groups in order: connected projects whose token needs a hand, the other connected ones, then the ones
 // FRED has seen but that are not connected. Empty groups are left out.
-export function projectGroups<Project extends Pick<ProjectRow, "token">>(projects: readonly Project[], now: number) {
-  const attention = (project: Project) => project.token !== null && tokenHealth(project.token, now).tone !== "ok";
+type ProjectHealth = Pick<ProjectRow, "token"> & Partial<Pick<ProjectRow, "configurations">>;
+
+export function projectHealth(project: ProjectHealth, now: number) {
+  const health = tokenHealth(project.token, now);
+  if (health.tone === "ok" && project.configurations?.some((config) => config.error)) {
+    return { tone: "warn", text: "Invalid configuration" } as const;
+  }
+  return health;
+}
+
+export function projectGroups<Project extends ProjectHealth>(projects: readonly Project[], now: number) {
+  const attention = (project: Project) => project.token !== null && projectHealth(project, now).tone !== "ok";
   return [
     { title: "Needs attention", projects: projects.filter(attention) },
     { title: "Connected", projects: projects.filter((project) => project.token && !attention(project)) },

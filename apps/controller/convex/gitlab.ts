@@ -28,6 +28,7 @@ const mergeRequestEvent = z.object({
     last_commit: z.object({ id: z.string() }),
     source_project_id: z.number().nullish(),
     source_branch: z.string().optional(),
+    target_branch: z.string().optional(),
   }),
   changes: z.object({ reviewers: reviewerChange, target_branch: z.object({ previous: z.string().nullish(), current: z.string().nullish() }).optional() }).optional(),
   reviewers: z.array(reviewer).optional(),

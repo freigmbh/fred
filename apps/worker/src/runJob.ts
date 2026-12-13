@@ -1,18 +1,19 @@
-import { failureSummary, readReviewResult, stage1Output, stageModels, type DiagnosticEvent } from "@fred/contracts";
+import { failureSummary, readReviewResult, defaultConfiguration, readConfiguration, resolveConfiguration, stageModels, type ConfiguredStage, type ConfigurationSnapshot, type DiagnosticEvent } from "@fred/contracts";
 import { Cause, Effect, Exit, Fiber, Option } from "effect";
 import type { z } from "zod";
 import { claimCorrelation, claimSecrets, reportFailure, runClaim } from "./claim";
 import { WorkerConfig } from "./config";
-import { Controller, type ClaimedJob, type UsageStage } from "./controller";
+import { Controller, type ClaimedJob } from "./controller";
 import { CloneError, ConfigError, ParseError, Timeout, type WorkerError } from "./errors";
 import { Git } from "./git";
 import { GitLab, type GitLabReview } from "./gitlab";
 import { ReviewProvider, type StageTranscript } from "./provider";
-import { detectionPrompt, validationPrompt } from "./prompts";
+import { runPipeline } from "./pipeline";
+import type { detectionPrompt } from "./prompts";
 import { prepareReview } from "./reviewCriteria";
 import { makeFindingCatalog } from "./findingCatalog";
 import { publishResult } from "./publish";
-import { buildResult, validationSchema, validationToolSchema } from "./result";
+import { buildResult } from "./result";
 import { makeUsage } from "./usage";
 import { transcriptRecord } from "./transcript";
 import { Diagnostics, makeDiagnosticRecorder } from "./diagnostics/recorder";
@@ -60,7 +61,7 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
         Effect.catchCause((cause) => Effect.logWarning(`Transcript of review ${job._id} ${attempt.stage} not stored: ${failureLine(classifyFailure(Cause.squash(cause), secrets))}`)),
       );
   // Brackets a phase with diagnostic events. A stage passes its selection so every later event names the model that ran.
-  const tracked = <A, E, R>(phase: DiagnosticEvent["phase"], operation: Effect.Effect<A, E, R>, selection?: { model: string; effort: NonNullable<DiagnosticEvent["effort"]> }) => Effect.gen(function* () {
+  const tracked = <A, E, R>(phase: DiagnosticEvent["phase"], operation: Effect.Effect<A, E, R>, selection?: { stageId: string; model: string; effort: NonNullable<DiagnosticEvent["effort"]> }) => Effect.gen(function* () {
     const started = Date.now();
     diagnostics.emit({ kind: "phase_started", phase, ...(selection ?? {}) });
     const value = yield* operation;
@@ -73,12 +74,12 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
     yield* publishResult(job, result, control, gitlab);
   }));
 
-  const analyse = (gitlab: GitLabReview, botUserIds: number[]) => Effect.gen(function* () {
+  const analyse = (gitlab: GitLabReview, botUserIds: number[], snapshot?: ConfigurationSnapshot) => Effect.gen(function* () {
     const prepared = yield* tracked("context", Effect.gen(function* () {
       const context = yield* gitlab.loadContext();
       if (context === undefined) return undefined;
       const selections = yield* Effect.try({
-        try: () => stageModels.parse(job.stageModels),
+        try: () => snapshot?.active ?? resolveConfiguration(defaultConfiguration, stageModels.parse(job.stageModels)),
         catch: (cause) => new ConfigError({ message: "Unsupported review model or effort selection", cause }),
       });
       yield* gitlab.ensureLabels();
@@ -96,7 +97,7 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
     }, { concurrency: 2 }));
     const { context, diffCatalog, workspace, criteria } = yield* tracked("instructions",
       prepareReview(input, head.path, target.path, selections, job.previousCriteria));
-    const contextHints = [...context.hints];
+    const contextHints = [...(job.legacyFallback ? [job.legacyFallback] : []), ...context.hints];
     if (context.incremental && context.reviewDiff.length === 0) {
       if ((yield* control.skip()).skipped) return;
       contextHints.push("No changes since the previous review; earlier findings are validated again because a review that posted some of them did not complete.");
@@ -106,10 +107,9 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
     const findingCatalog = makeFindingCatalog(previous);
     const promptInput = { context, botUserIds, instructions, skills: workspace.skills.entries, findingCatalog, diffCatalog };
     const prompted = { reviewRulesSha: instructions.reviewRulesSha, ...release, ...(config.FRED_VERSION ? { fredVersion: config.FRED_VERSION } : {}) };
-    const runStage = <A>(identity: UsageStage, renderPrompt: ReturnType<typeof detectionPrompt>, schema: z.ZodType<A>, toolSchema: z.ZodType) => Effect.gen(function* () {
-      const { stage } = identity;
-      const { model, effort } = selections[stage];
-      const usage = yield* makeUsage(job, control, identity, model);
+    const runStage = <A>(selection: ConfiguredStage, renderPrompt: ReturnType<typeof detectionPrompt>, schema: z.ZodType<A>, toolSchema: z.ZodType) => Effect.gen(function* () {
+      const { type: stage, id: stageId, model, effort } = selection;
+      const usage = yield* makeUsage(job, control, { stage, stageId }, model);
       let live: StageTranscript | undefined;
       const outcome = yield* tracked(stage, stageDeadline(Effect.gen(function* () {
         const prompt = yield* renderPrompt;
@@ -121,21 +121,22 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
         return { ...result, hints: [...prompt.hints, ...result.hints] };
       }).pipe(Effect.tapErrorTag("ProviderError", (error) => Effect.sync(() => {
         diagnostics.emit({ kind: "failed", phase: stage, failure: classifyFailure(error, secrets) });
-      })))), { model, effort }).pipe(
-        Effect.onExit((exit) => captureTranscript(live, { stage, model, effort, outcome: attemptOutcome(exit), ...prompted })),
+      })))), { model, effort, stageId }).pipe(
+        Effect.onExit((exit) => captureTranscript(live, { stage, stageId, model, effort, outcome: attemptOutcome(exit), ...prompted })),
         Effect.tapError((error) => controllerReachable(error) ? usage.finish().pipe(Effect.ignore) : Effect.void),
       );
       const ledgerConfirmed = yield* usage.finish();
       return { ...outcome, usageConfirmed: ledgerConfirmed && outcome.usageConfirmed };
     });
-    const detection = yield* runStage({ stage: "detect", stageId: "detect" }, detectionPrompt(promptInput), stage1Output, stage1Output);
-    const validation = yield* runStage({ stage: "validate", stageId: "validate" }, validationPrompt(promptInput, detection.output.candidates), validationSchema(detection.output.candidates, previous), validationToolSchema);
-    const hints = [...instructions.hints, ...contextHints, ...detection.hints, ...validation.hints];
-    if (job.usageIncomplete || !detection.usageConfirmed || !validation.usageConfirmed) {
+    const pipeline = yield* runPipeline(selections, workspace, promptInput, previous, runStage);
+    const hints = [...instructions.hints, ...contextHints, ...pipeline.hints];
+    if (job.usageIncomplete || !pipeline.usageConfirmed) {
       hints.push("Usage accounting is incomplete for this review; recorded spend may be below the provider bill.");
       if (!job.usageIncomplete) yield* control.markUsageIncomplete("Final provider usage was not confirmed");
     }
-    const result = yield* buildResult({ jobId: job._id, candidates: detection.output.candidates, validation: validation.output, previous, context, botUserIds, hints, instructions: instructions.summary, fredVersion: config.FRED_VERSION });
+    const result = yield* buildResult({ jobId: job._id, candidates: pipeline.candidates, validation: pipeline.validation, previous,
+      context, botUserIds, hints, instructions: instructions.summary, fredVersion: config.FRED_VERSION,
+      review: selections.review, pipeline: pipeline.executed, snapshot });
     yield* tracked("save", control.saveResult(JSON.stringify(result), yield* criteria()));
     yield* tracked("publish", publishResult(job, result, control, gitlab));
   });
@@ -144,11 +145,16 @@ export const runJob = (job: ClaimedJob) => Effect.gen(function* () {
     secrets,
     heartbeat: control.heartbeat,
     phase: () => diagnostics.snapshot().phase,
-    work: (scope) => {
-      const gitlab = gitlabService.forReview({ ...scope, headSha: job.headSha, previousReviewedSha: job.previousReviewedSha, checkCriteria: job.checkCriteria });
-      return (job.resultJson === undefined ? analyse(gitlab, scope.botUserIds) : resume(gitlab, job.resultJson))
+    work: (scope) => Effect.gen(function* () {
+      const snapshot = job.configuration && !job.resultJson ? yield* Effect.try({
+        try: () => readConfiguration(job.configuration!),
+        catch: (cause) => new ConfigError({ message: "Invalid saved configuration", cause }),
+      }) : undefined;
+      const gitlab = gitlabService.forReview({ ...scope, headSha: job.headSha, previousReviewedSha: job.previousReviewedSha, checkCriteria: job.checkCriteria,
+        ...(snapshot && { instructionSha: snapshot.active.sha, targetBranch: snapshot.branch }) });
+      return yield* (job.resultJson === undefined ? analyse(gitlab, scope.botUserIds, snapshot) : resume(gitlab, job.resultJson))
         .pipe(Effect.scoped, Effect.provideService(Diagnostics, diagnostics));
-    },
+    }),
     // A lost controller interrupts analysis instead of failing it, so the review can be requested again.
     failed: (error, failure) => Effect.gen(function* () {
       if (error._tag === "ControllerError") {

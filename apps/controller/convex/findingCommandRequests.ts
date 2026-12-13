@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx } from "./_generated/server";
+import { germanForMr } from "./gitlabMessages";
 import { gitlabRetryDelaysMs } from "./gitlabRest";
 import { authorizeFindingCommand } from "./gitlabVerification";
 import { noteKeys } from "./noteKeys";
@@ -43,7 +44,9 @@ async function failReceipt(ctx: MutationCtx, receipt: Receipt, failure: keyof ty
   if (!project) return;
   await scheduleMrNote(ctx, { key: noteKeys.commandVerification(receipt._id), gitlabProjectId: project.gitlabProjectId,
     projectPath: project.path, mrIid: receipt.command.mrIid, provider: "fred",
-    body: `Finding command could not be verified: ${failureMessages[failure]} No finding was changed. Post a new command after the problem is corrected.` });
+    body: await germanForMr(ctx, { projectId: project._id, mrIid: receipt.command.mrIid })
+      ? "GitLab konnte den Befehl nicht bestätigen. Kein Befund wurde geändert. Sende den Befehl erneut, sobald das Problem behoben ist."
+      : `Finding command could not be verified: ${failureMessages[failure]} No finding was changed. Post a new command after the problem is corrected.` });
 }
 
 async function retryReceipt(ctx: MutationCtx, receipt: Receipt) {

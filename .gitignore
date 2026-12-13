@@ -13,3 +13,4 @@ apps/ui/dist/
 release.json
 release-notes.md
 docker/tls/
+packages/cli/dist/

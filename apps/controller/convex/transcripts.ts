@@ -50,8 +50,8 @@ export const record = internalMutation({
     const job = await collectingJob(ctx, row.jobId, leaseToken);
     const leaseGeneration = job.leaseGeneration ?? 0;
     const existing = await ctx.db.query("transcripts").withIndex("by_job", (q) =>
-      q.eq("jobId", job._id).eq("leaseGeneration", leaseGeneration).eq("stage", row.stage)).first();
-    if (existing) return false;
+      q.eq("jobId", job._id).eq("leaseGeneration", leaseGeneration).eq("stage", row.stage)).collect();
+    if (existing.some((entry) => (entry.stageId ?? entry.stage) === (row.stageId ?? row.stage))) return false;
     await ctx.db.insert("transcripts", { ...row, leaseGeneration, recordedAt: Date.now() });
     return true;
   },
@@ -92,7 +92,7 @@ export const downloadTranscript = action({
     const transcript = await ctx.runQuery(internal.transcripts.readTranscript, { transcriptId: args.transcriptId });
     const blob = transcript?.storageId && await ctx.storage.get(transcript.storageId);
     if (!transcript || !blob) throw new ConvexError("transcript_unavailable");
-    return { fileName: `fred-${transcript.jobId}-${transcript.stage}-g${transcript.leaseGeneration}.json.gz`, bytes: await blob.arrayBuffer() };
+    return { fileName: `fred-${transcript.jobId}-${transcript.stageId ?? transcript.stage}-g${transcript.leaseGeneration}.json.gz`, bytes: await blob.arrayBuffer() };
   },
 });
 

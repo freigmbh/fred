@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findingsText, reasonSentence, reasonText, workerText } from "./display";
-
-describe("findingsText", () => {
-  it("lists severities in order and leaves out zero counts", () => {
-    expect(findingsText({ blocking: 2, should_fix: 0, nit: 1 })).toBe("2\u00a0blocking ·\u00a01\u00a0nit");
-    expect(findingsText({ blocking: 0, should_fix: 0, nit: 0 })).toBe("");
-  });
-});
+import { reasonSentence, reasonText, workerText } from "./display";
 
 describe("workerText", () => {
   it("names the worker, says when the job was claimed again, and marks a job no worker claimed", () => {

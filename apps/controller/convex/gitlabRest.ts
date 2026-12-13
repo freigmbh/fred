@@ -8,7 +8,7 @@ export function retryableStatus(status: number) {
 // The waits before each retry of a GitLab call, in order. Comment delivery uses all four, command verification the first three.
 export const gitlabRetryDelaysMs = [5_000, 30_000, 120_000, 300_000] as const;
 
-type RestRequest = { method?: "GET" | "POST" | "PUT"; json?: unknown; form?: FormData };
+type RestRequest = { method?: "GET" | "HEAD" | "POST" | "PUT"; json?: unknown; form?: FormData };
 
 // Sends REST requests to GITLAB_URL as one project access token, with a ten-second timeout each. Redirects are errors, so
 // the PRIVATE-TOKEN header never reaches another host. Null without a usable GITLAB_URL.

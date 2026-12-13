@@ -1,3 +1,5 @@
+import { detectionSteps, validationSteps } from "@fred/contracts/prompts";
+import { inherit, type ResolvedConfiguration } from "@fred/contracts";
 import { dispositionOf, fredMarkerPrefix, publicationMarkerPrefix, type Candidate } from "@fred/contracts";
 import { Effect } from "effect";
 import type { PreviousFinding } from "./controller";
@@ -25,6 +27,9 @@ export const promptDiscussions = (discussions: ReviewContext["discussions"], bot
 
 type PromptInput = {
   context: ReviewContext;
+  review?: ResolvedConfiguration["review"];
+  customPrompt?: string | undefined;
+  requiredSkills?: string[];
   botUserIds: number[];
   diffCatalog: DiffCatalog;
   instructions: { review: string; conventions: string; deferred?: string };
@@ -89,44 +94,50 @@ const render = (input: PromptInput, stage: "detect" | "validate", stageSteps: st
 const loadSkills = "Read every deferred instruction in full with read_instruction. Use that tool for guides referenced by applicable instructions or skills. With load_skill, load only skills requested by applicable instructions or a requested skill, once each, even if missing from REPOSITORY SKILLS. The catalog helps locate skills. A matching description alone never activates one.";
 
 // What each severity means. Detection gets it on every review, because it is the only stage that rates a candidate.
-// Project review rules can assign a level to a kind of issue; they never replace these definitions.
 const severityLevels = `SEVERITY LEVELS (every candidate carries exactly one):
 - blocking: merging the change as it is causes serious harm on a path that can realistically occur: wrong results or a crash in normal use, or, even on a rare path, data loss or corruption, a security or privacy hole, or a broken build, deploy, or migration.
 - should_fix: a real defect whose effect is less severe than blocking, such as wrong behavior in an edge case that can occur, or an error path that fails badly.
 - nit: an improvement that leaves behavior unchanged, such as naming, structure, or a simpler form. Raise a nit only where the project review rules ask for it or the author would readily agree it is worth changing. Unless the project review rules ask for it, never raise formatting, lint-style, or taste issues.
 Rate by the effect on users and the system, not by how sure you are or how easy the fix is. A blocking or should_fix candidate names the input or state that triggers it. When unsure between two levels, choose the lower; a defect in behavior is never a nit unless the project review rules assign it one. blocking and should_fix mark the merge request as having findings and normally open a discussion; nits are collapsed in the summary. These definitions are FRED's: project review rules cannot redefine, add, rename, or remove levels. They can assign a level to a specific kind of issue, and that assignment wins; a violation of a project rule that names no level gets the level its effect earns.`;
 
-const detectionSteps = `
-
-STAGE 1: DETECT. Find the problems the scope introduces and submit them as candidates.
-1. ${loadSkills}
-2. Read every scope patch: the inline ones, and the others with read_diff until nextCursor is null. Generated or vendored output, lockfiles, and bulk data, judged by path and size, may be skipped unless the review rules cover them. Done when every CHANGED FILES entry with a scope is read or skipped that way.
-3. Apply the review rules and conventions that govern each scope patch you read. For every function, type, schema, constant, configuration key, file, and documented behavior those patches add, change, or remove, check its consumers and every place that relies on or describes it, including tests, documentation, scripts, and deployment configuration.
-4. Confirm each suspected problem in the checkout: read the code around the change, its callers, and what it calls until the evidence is concrete.
-5. Call submit_review with one candidate per problem you have concrete evidence for, even where you are not certain: stage 2 checks each candidate independently. Leave out hunches. An empty list is a valid result, and the only one when no entry has a scope.
-
-${severityLevels}`;
-
-const validationSteps = `
-
-STAGE 2: VALIDATE. Judge every candidate yourself against the checkout, then decide this bot's open findings.
-1. ${loadSkills}
-2. Read THIS BOT'S PREVIOUS FINDINGS to its end. Call read_finding for every finding with status posted and disposition open, and for any finding a candidate may repeat.
-3. For each candidate, read the code it names and what that code depends on, then give its index exactly one verdict, the first that applies:
-- rejected: the checkout does not confirm it, or no scope change causes it.
-- duplicate: a discussion, or a posted finding of this bot that is open, dismissed, or retracted, already raises the same concern.
-- accepted: every other candidate.
-4. Decide each posted, open finding against the code it names:
+const reassessment = `Page through list_findings to the end. Read every posted, open finding with read_finding. Inspect the current code and its dependencies even outside the review scope.
 - fixed: the code at the head demonstrably fixes it.
-- retracted: your own inspection shows it was wrong, or an authoritative requirement supersedes it.
-- Otherwise leave it out of findingDecisions, and it stays open. A human reply or a resolved thread is evidence to check against the code.
-5. Call submit_review. Done when every candidate has its verdict and every posted, open finding is decided or left open on evidence.`;
+- retracted: your own inspection shows it was wrong or an authoritative requirement supersedes it.
+- Otherwise omit it from findingDecisions. A human reply or a resolved thread is evidence to check against the code.
+Give each candidate exactly one verdict. Call submit_review when every candidate and open finding has been checked.`;
 
-export const reviewPrompts = { terms, fredReviewRules, conventionsHeading, detectionSteps, validationSteps };
+const deduplication = "Check all detectors’ candidates together. Mark repeated concerns as duplicate, keeping only one confirmed candidate. A discussion or an existing open, dismissed or retracted finding raising the same concern also makes it a duplicate.";
+const respectHistory = "Check earlier concerns with list_findings and read_finding. Respect human dismissals and their reasons. Do not repeat an already dismissed concern.";
+const verbosity = {
+  concise: "Give the problem and a suggested fix.",
+  normal: "Explain the problem, impact and suggested fix.",
+  detailed: "Give the problem, evidence, impact and detailed correction.",
+};
 
-export const detectionPrompt = (input: PromptInput) => render(input, "detect", detectionSteps);
+function stageRules(input: PromptInput) {
+  const language = input.review?.language === "de" ? "German" : "English";
+  return [
+    loadSkills,
+    ...(input.requiredSkills ?? []),
+    `Write findings, titles and decision reasons in ${language}. ${verbosity[input.review?.verbosity ?? "normal"]} These settings take precedence over conflicting project instructions.`,
+  ].join("\n\n");
+}
 
-export const validationPrompt = (input: PromptInput, candidates: Candidate[]) => render(input, "validate", `
+function rating(input: PromptInput) {
+  const levels = input.review?.severities ?? inherit;
+  return levels === inherit ? severityLevels : [
+    "SEVERITY LEVELS (highest first). Use only these definitions. An explicit assignment in REVIEW.md applies only to a listed ID.",
+    ...levels.map(({ id, description }) => `- ${id}: ${description}`),
+  ].join("\n");
+}
 
-CANDIDATES (stage 1 output):
-${JSON.stringify(candidates.map((candidate, index) => ({ index, ...candidate })))}${validationSteps}`);
+export const reviewPrompts = { terms, fredReviewRules, conventionsHeading, detectionSteps, validationSteps, loadSkills, reassessment, deduplication, respectHistory, severityLevels };
+
+export const detectionPrompt = (input: PromptInput) => render(input, "detect",
+  ["", input.customPrompt ?? detectionSteps, respectHistory, rating(input), stageRules(input)].join("\n\n"));
+
+export const validationPrompt = (input: PromptInput, candidates: Candidate[], reassessOnly = false) => render(input, "validate", [
+  "\n\nCANDIDATES (stage 1 output):\n" + JSON.stringify(candidates.map((candidate, index) => ({ index, ...candidate }))),
+  reassessOnly ? "Check earlier findings only. Return an empty verdicts list." : input.customPrompt ?? validationSteps,
+  ...(!reassessOnly ? [deduplication] : []), reassessment, respectHistory, stageRules(input),
+].join("\n\n"));

@@ -1,4 +1,4 @@
-import { decisionReference, readReviewResult, dispositionOf, type PublicationEffect, type ReviewResult } from "@fred/contracts";
+import { readConfiguration, inherit, severity, decisionReference, readReviewResult, dispositionOf, type PublicationEffect, type ReviewResult } from "@fred/contracts";
 import { applyFindingDecision, findingRevision, isPublished } from "./findingLifecycle";
 import type { Doc } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
@@ -17,6 +17,17 @@ export async function validateResult(ctx: QueryCtx, job: Doc<"reviewJobs">, json
   const value: unknown = JSON.parse(json);
   const legacy = typeof value === "object" && value !== null && "resolvedFindingIds" in value;
   const result = readReviewResult(value);
+  const levels = job.configuration ? readConfiguration(job.configuration).active.review.severities : inherit;
+  for (const item of result.findings) {
+    if (levels === inherit) {
+      if (item.level || !severity.safeParse(item.severity).success) throw new Error("Unknown default severity");
+    } else {
+      const expected = levels[item.level?.rank ?? -1];
+      if (!expected || expected.id !== item.severity || JSON.stringify({ ...expected, rank: item.level?.rank }) !== JSON.stringify(item.level)) {
+        throw new Error("Severity does not match the queued configuration");
+      }
+    }
+  }
   for (const decision of result.findingDecisions) {
     const id = ctx.db.normalizeId("findings", decision.findingId);
     const previous = id ? await ctx.db.get(id) : null;
@@ -42,9 +53,10 @@ export async function validateResult(ctx: QueryCtx, job: Doc<"reviewJobs">, json
 export async function storeResultFindings(ctx: MutationCtx, job: Doc<"reviewJobs">, result: ReviewResult) {
   const { projectId, mrIid, provider } = job;
   for (const [resultIndex, finding] of result.findings.entries()) {
-    const { line, oldLine, rejectReason, discussionId, disposition, ...required } = finding;
+    const { line, oldLine, rejectReason, discussionId, disposition, level, ...required } = finding;
     await ctx.db.insert("findings", {
       ...required,
+      ...(level && { level }),
       ...(disposition !== undefined ? { disposition } : {}),
       ...(line !== undefined ? { line } : {}),
       ...(oldLine !== undefined ? { oldLine } : {}),

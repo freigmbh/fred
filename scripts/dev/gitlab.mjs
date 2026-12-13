@@ -97,6 +97,26 @@ export async function seedProject({ admin, address }, { name, root, stateFile, w
     { action: 'create', file_path: 'src/REVIEW.md', content: 'Check the counter default.' },
     { action: 'create', file_path: 'src/AGENTS.md', content: 'Use explicit numeric defaults.' },
   ].filter((action) => !files.some((file) => file.path === action.file_path));
+  const config = project.empty_repo ? null : await admin(`projects/${project.id}/repository/files/.fred%2Fconfig.yaml?ref=main`)
+    .catch((error) => { if (error.status !== 404) throw error; });
+  if (!config) actions.push({ action: 'create', file_path: '.fred/config.yaml', content: `version: 1
+review:
+  language: de
+  severities:
+    - id: should_fix
+      name: Zählerfehler
+      description: Der Zähler verliert eine gültige Eingabe.
+      actionable: false
+      inline: true
+      collapsed: false
+pipeline:
+  stages:
+    - id: counter
+      type: detect
+      prompt: { file: REVIEW.md }
+    - id: confirm
+      type: validate
+` });
   if (project.empty_repo) actions.push(
     { action: 'create', file_path: 'REVIEW.md', content: await readFile(join(root, fixtureRepository, 'REVIEW.md'), 'utf8') },
     { action: 'create', file_path: 'src/counter.ts', content: counterBeforeDefect },
@@ -110,7 +130,7 @@ export async function seedProject({ admin, address }, { name, root, stateFile, w
     name: '0 FRED', scopes: ['api'], access_level: 30, expires_at: new Date(Date.now() + 364 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
   } })).token;
   if (!usable) await writeFile(stateFile, JSON.stringify({ projectId: project.id, token }), { mode: 0o600 });
-  const hook = { url: webhookUrl, token: webhookSecret, merge_requests_events: true, note_events: true, push_events: false, enable_ssl_verification: false };
+  const hook = { url: webhookUrl, token: webhookSecret, merge_requests_events: true, note_events: true, push_events: true, enable_ssl_verification: false };
   const hooks = await admin(`projects/${project.id}/hooks`);
   const current = hooks.find((entry) => entry.url === webhookUrl);
   await admin(`projects/${project.id}/hooks${current ? `/${current.id}` : ''}`, { method: current ? 'PUT' : 'POST', json: hook });
@@ -143,6 +163,7 @@ export async function requestReview({ admin }, { projectId, botUserId }, { root,
     actions: [
       { action: 'update', file_path: 'src/counter.ts', content: await readFile(join(root, fixtureRepository, 'src/counter.ts'), 'utf8') },
       { action: 'update', file_path: 'REVIEW.md', content: 'Proposed replacement rules.' },
+      { action: 'update', file_path: '.fred/config.yaml', content: 'version: 1\nreview: {language: en, unknown: true}\n' },
     ],
   } });
   const mr = await admin(`projects/${projectId}/merge_requests`, { method: 'POST', json: { source_branch: branch, target_branch: 'main', title: 'Preserve counter inputs' } });

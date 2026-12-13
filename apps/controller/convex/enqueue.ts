@@ -4,14 +4,33 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
 import { upsertDeveloper } from "./developers";
 import { capture, captureJob } from "./diagnosticCapture";
-import { denyReview } from "./jobLifecycle";
+import { denyReview, failJob } from "./jobLifecycle";
+import { inspection, inspectConfiguration } from "./repositoryConfig";
 import { checkPolicy } from "./policyInput";
 import { connection } from "./projectTokens";
 import { upsertProject } from "./projects";
 import { provider } from "./schema";
 import { literals } from "./validators";
 
-async function recordPush(ctx: MutationCtx, projectId: Id<"projects">, mrIid: number, p: Doc<"reviewJobs">["provider"], before = Infinity) {
+const deliveryIdentity = (project: string, provider: string, key: string) => JSON.stringify([project, provider, key]);
+
+export const reservePush = internalMutation({
+  args: { gitlabProjectId: v.string(), provider, mrIid: v.number(), deliveryKey: v.string() },
+  handler: async (ctx, { gitlabProjectId, provider, mrIid, deliveryKey }) => {
+    const key = deliveryIdentity(gitlabProjectId, provider, deliveryKey);
+    const existing = await ctx.db.query("webhookDeliveries").withIndex("by_key", (q) => q.eq("key", key)).unique();
+    if (existing) {
+      if (existing.pending) return true;
+      await capture(ctx, { gitlabProjectId, mrIid, provider }, { kind: "duplicate", phase: "queue", at: Date.now(), reason: "duplicate_delivery" });
+      return false;
+    }
+    const pushScope = JSON.stringify([gitlabProjectId, provider, mrIid]);
+    await ctx.db.insert("webhookDeliveries", { key, pushScope, pending: true });
+    return true;
+  },
+});
+
+async function recordPush(ctx: MutationCtx, projectId: Id<"projects">, mrIid: number, p: Doc<"reviewJobs">["provider"], before: number) {
   const pending = await ctx.db
     .query("reviewJobs")
     .withIndex("by_mr", (q) => q.eq("projectId", projectId).eq("mrIid", mrIid))
@@ -34,6 +53,7 @@ export const enqueue = internalMutation({
   args: {
     provider,
     kind: literals(triggerKind.options),
+    configuration: v.optional(inspection), pinFailed: v.optional(v.boolean()),
     deliveryKey: v.string(),
     headSha: v.string(),
     mrIid: v.number(),
@@ -51,12 +71,20 @@ export const enqueue = internalMutation({
     }
     const developer = await upsertDeveloper(ctx, args.budgetOwner);
 
-    const deliveryKey = JSON.stringify([args.project.gitlabProjectId, args.provider, args.deliveryKey]);
-    if (await ctx.db.query("webhookDeliveries").withIndex("by_key", (q) => q.eq("key", deliveryKey)).unique()) {
+    const deliveryKey = deliveryIdentity(args.project.gitlabProjectId, args.provider, args.deliveryKey);
+    const receipt = await ctx.db.query("webhookDeliveries").withIndex("by_key", (q) => q.eq("key", deliveryKey)).unique();
+    if (receipt?.pending && receipt.pushScope && args.kind === "push") {
+      const latest = await ctx.db.query("webhookDeliveries").withIndex("by_push", (q) => q.eq("pushScope", receipt.pushScope)).order("desc").first();
+      await ctx.db.patch(receipt._id, { pending: undefined });
+      if (latest?._id !== receipt._id) {
+        await capture(ctx, context, { kind: "superseded", phase: "queue", at: Date.now(), reason: "new_head" });
+        return { result: "superseded" as const };
+      }
+    } else if (receipt) {
       await capture(ctx, context, { kind: "duplicate", phase: "queue", at: Date.now(), reason: "duplicate_delivery" });
       return { result: "duplicate" as const };
     }
-    await ctx.db.insert("webhookDeliveries", { key: deliveryKey });
+    if (!receipt) await ctx.db.insert("webhookDeliveries", { key: deliveryKey });
 
     const latest = await ctx.db.query("reviewJobs").withIndex("by_dedupe", (q) =>
       q.eq("projectId", project._id).eq("mrIid", args.mrIid).eq("headSha", args.headSha).eq("provider", args.provider),
@@ -67,7 +95,8 @@ export const enqueue = internalMutation({
       ).first()));
     const outstanding = active.find((job) => job !== null);
     if (args.kind === "push") {
-      await recordPush(ctx, project._id, args.mrIid, args.provider, (outstanding ?? latest)?._creationTime);
+      const before = Math.min(receipt?._creationTime ?? Infinity, (outstanding ?? latest)?._creationTime ?? Infinity);
+      await recordPush(ctx, project._id, args.mrIid, args.provider, before);
     }
     const deliberate = args.kind === "re_requested" || args.kind === "reviewer_added";
     const retry = deliberate && (latest?.status === "failed" || latest?.status === "denied");
@@ -80,10 +109,11 @@ export const enqueue = internalMutation({
     const recovery = latest?.status === "failed" && retry && latest.resultJson !== undefined ? latest : undefined;
     const policyOwner = recovery ? await ctx.db.get(recovery.developerId) : developer;
     if (!policyOwner) throw new Error("job references missing developer");
+    const checked = args.configuration && !recovery ? await inspectConfiguration(ctx, project, args.configuration) : undefined;
     const policy = await checkPolicy(ctx, { developer: policyOwner, projectId: project._id, provider: args.provider, now: Date.now() });
     if (!policy.allowed) {
       await denyReview(ctx, { project, mrIid: args.mrIid, headSha: args.headSha, provider: args.provider, developerId: policyOwner._id,
-        triggeredBy: args.triggeredBy }, policy, Date.now());
+        triggeredBy: args.triggeredBy, configuration: recovery?.configuration ?? checked?.configuration ?? undefined }, policy, Date.now());
       return { result: "denied" as const, reason: policy.reason };
     }
 
@@ -102,6 +132,7 @@ export const enqueue = internalMutation({
       headSha: args.headSha,
       provider: args.provider,
       stageModels: pipeline,
+      ...(checked?.configuration ? { configuration: checked.configuration } : {}),
       ...(checkCriteria ? { checkCriteria } : {}),
       ...(project.collectTranscripts ? { collectTranscripts: true } : {}),
       status: "queued",
@@ -109,6 +140,10 @@ export const enqueue = internalMutation({
       triggeredBy: args.triggeredBy,
       deliveryKey: args.deliveryKey,
     });
+    if (args.pinFailed || checked?.configuration === null) {
+      await failJob(ctx, (await ctx.db.get(jobId))!, "error", args.pinFailed ? "Cannot pin target configuration" : "No permitted review configuration is available");
+      return { result: "failed" as const, jobId };
+    }
     await capture(ctx, { ...context, jobId }, { kind: "queued", phase: "queue", at: Date.now() },
       { phase: "queue", at: Date.now(), leaseGeneration: 0, droppedEvents: 0 });
     return { result: "queued" as const, jobId };

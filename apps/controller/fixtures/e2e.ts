@@ -1,7 +1,15 @@
 import { defaultStageModels } from "@fred/contracts";
+import type { HttpRouter } from "convex/server";
 import { v } from "convex/values";
-import { internalMutation, internalQuery } from "./_generated/server";
+import { httpAction, internalMutation, internalQuery } from "./_generated/server";
 import { sealToken } from "./tokenVault";
+
+export function registerGitLab(http: HttpRouter) {
+  http.route({ path: "/api/v4/projects/1/repository/branches/main", method: "GET",
+    handler: httpAction(async () => Response.json({ commit: { id: "b".repeat(40) } })) });
+  http.route({ pathPrefix: "/api/v4/projects/1/repository/files/", method: "GET",
+    handler: httpAction(async () => new Response(null, { status: 404 })) });
+}
 
 export const seed = internalMutation({
   args: {},

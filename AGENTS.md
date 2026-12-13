@@ -1,6 +1,6 @@
 # FRED
 
-FRED reviews GitLab merge requests. A GitLab webhook reaches the controller (self-hosted Convex), which applies policy and queues a review job. The worker (one Node process, Effect v4) claims the job together with the project's token, checks out the MR, runs two model stages through OpenRouter (detect, then validate), saves the result, and publishes it on the MR as the project's FRED bot. That bot is the bot user of the project's `0 FRED` project access token.
+FRED reviews GitLab merge requests. A GitLab webhook reaches the controller (self-hosted Convex), which applies policy and queues a review job. The worker (one Node process, Effect v4) claims the job together with the project's token, checks out the MR, runs the configured OpenRouter stages (detect, then validate by default), saves the result, and publishes it on the MR as the project's FRED bot. That bot is the bot user of the project's `0 FRED` project access token.
 
 ## Read before you edit
 
@@ -54,11 +54,11 @@ These are deliberate. Do not "fix" them. If a task seems to need one changed, sa
 - GitLab only. No forge abstraction and no adapter for another forge. GitLab API calls stay in the worker's `gitlab` module and the controller's `gitlab*.ts` files. `scripts/dev/gitlab.mjs` is the one exception, for the local container.
 - No per-review dollar cap, no ignore list, and no limit on model calls or tool calls. The limits that exist are the monthly budget, the kill switch, and a timeout per model stage.
 - The bot comments and sets labels. It never approves an MR and never sets a blocking status.
-- Blocking and should-fix findings get a thread at their place in the diff; one without a place stays in the summary. Nits stay collapsed in the summary and never get a thread.
+- By default, blocking and should-fix findings get a thread at their place in the diff; one without a place stays in the summary. Nits stay collapsed by default. Custom severity definitions independently control actionability, inline publication, and collapsing.
 - Every denial and every failure posts exactly one comment on the MR. Size labels are the one exception: a failed size label posts nothing and goes to diagnostics.
 - The review agent can only read and search its checkout, including repo skills. It has no shell, no writes, no network, and no worker credentials. Repo instructions cannot widen that.
 - New work is always provider `fred`. `claude` and `codex` are retired: their history stays readable, they never trigger, and commands on their findings are refused.
-- Model and effort come from the project's review pipeline, which the admin picks from OpenRouter's catalog. The pipeline is snapshotted on the job at enqueue and the worker uses that snapshot to the end. Model choice is independent of bot identity.
+- The controller resolves the target branch’s root `.fred/config.yaml` against admin selections and model access, freezes the effective configuration at enqueue and checks restrictions again at analysis claim. Fall back within the same branch, then to permitted project defaults. Saved publication stays immutable. Model choice is independent of bot identity.
 - Findings are never deleted, whatever their status.
 - `usageEvents` is append-only. Cost is what OpenRouter reported; a missing cost is recorded as a gap, never estimated. A correction is a new row with `supersedes`.
 - Signing in with GitLab opens one page: the developer's own reviews and budget. Everything else needs the admin role, `developers.admin`. FRED does not check project membership, so a developer who is not an admin never sees another developer's reviews. See `docs/reference.html#sign-in`.

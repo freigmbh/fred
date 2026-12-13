@@ -9,7 +9,7 @@ import { TranscriptError } from "./errors";
 import type { StageTranscript } from "./provider";
 
 type StoreArgs = FunctionArgs<typeof api.transcripts.store>;
-type Attempt = Pick<StoreArgs, "stage" | "model" | "effort" | "outcome"> & { release?: string | undefined; fredVersion?: string | undefined; reviewRulesSha: string };
+type Attempt = Pick<StoreArgs, "stage" | "stageId" | "model" | "effort" | "outcome"> & { release?: string | undefined; fredVersion?: string | undefined; reviewRulesSha: string };
 
 // Gzipped transcripts above this size are recorded as omitted. Convex caps one function argument at 16 MiB.
 const transcriptByteLimit = 8 * 1024 * 1024;
@@ -19,7 +19,7 @@ const gzipAsync = promisify(gzip);
 function transcriptJson(job: ClaimedJob, attempt: Attempt, live: StageTranscript, endedAt: number, secrets: readonly string[]) {
   const { stage, model, effort, outcome, release, fredVersion, reviewRulesSha } = attempt;
   return JSON.stringify({
-    format: "fred-transcript/1", jobId: job._id, provider: job.provider, stage, leaseGeneration: job.leaseGeneration ?? 0,
+    format: "fred-transcript/1", jobId: job._id, provider: job.provider, stage, stageId: attempt.stageId ?? stage, leaseGeneration: job.leaseGeneration ?? 0,
     model, effort, outcome, release, fredVersion, reviewRulesSha, startedAt: live.startedAt, endedAt, tools: live.tools, messages: live.messages, turns: live.turns,
   }, (_key, value: unknown) => typeof value === "string" ? redactSecrets(value, secrets) : value);
 }

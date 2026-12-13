@@ -63,6 +63,21 @@ describe("checkout tools with synthetic repository files", () => {
     expect(JSON.parse(yield* tools.execute("grep", { query: "TOKEN" })).matches).toEqual([]);
   })));
 
+  it("keeps a valid required skill usable alongside an empty namesake and a binary skill", async () => {
+    const target = path.join(directory, "target");
+    await mkdir(path.join(target, "security"));
+    await writeFile(path.join(target, "security/SKILL.md"), "");
+    const binary = "broken\n/placeholder/SKILL.md";
+    const invalid = path.dirname(path.join(target, binary));
+    await mkdir(invalid, { recursive: true });
+    await writeFile(path.join(invalid, "SKILL.md"), "\0");
+    const { skills } = await Effect.runPromise(openWorkspace(checkout, target, makeDiffCatalog(fixtureContext).entries));
+    expect(await Effect.runPromise(skills.load("security", true))).toContain("Read references.md");
+    await expect(Effect.runPromise(skills.load(binary, true))).rejects.toThrow("Required skill");
+    expect(skills.hints).toHaveLength(2);
+    expect(skills.hints.join("")).not.toContain("\n");
+  });
+
   it("loads nested skills and references while missing names produce a reusable hint", () => Effect.runPromise(Effect.gen(function* () {
     expect(yield* tools.execute("list_skills", {})).toContain("security");
     expect(yield* tools.execute("load_skill", { name: "security" })).toContain("Read references.md");

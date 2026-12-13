@@ -13,7 +13,7 @@ import { comparison, diff, diffRefs, diffVersion, discussion, mergeRequest, note
 // an earlier token's bot wrote still count as FRED's.
 export type MrScope = { projectId: number; mrIid: number; botUserIds: number[]; token: string };
 // A review also pins its claimed head and, for incremental review, the head the previous review covered.
-export type ReviewScope = MrScope & { headSha: string; previousReviewedSha?: string | undefined; checkCriteria?: boolean | undefined };
+export type ReviewScope = MrScope & { headSha: string; instructionSha?: string; targetBranch?: string; previousReviewedSha?: string | undefined; checkCriteria?: boolean | undefined };
 type Options = { baseUrl: string; fetch?: typeof fetch };
 class OutdatedReview extends Data.TaggedError("OutdatedReview")<{}> {}
 const retry = { times: 3, schedule: Schedule.exponential("250 millis"), while: (error: GitLabError | OutdatedReview) => error._tag === "GitLabError" && error.retryable === true };
@@ -214,15 +214,15 @@ export const makeGitLabReview = (options: Options, scope: ReviewScope) => {
     } else if (baseline === scope.headSha) {
       hints.push("This commit was deliberately re-requested; this review covers the full MR again.");
     }
-    const { commit } = yield* client.get(`${project}/repository/branches/${encodeURIComponent(metadata.target_branch)}`,
-      z.object({ commit: z.object({ id: z.string().min(1) }) }));
+    const instructionSha = scope.instructionSha ?? (yield* client.get(`${project}/repository/branches/${encodeURIComponent(metadata.target_branch)}`,
+      z.object({ commit: z.object({ id: z.string().min(1) }) }))).commit.id;
     const existing = yield* discussions();
-    const context: ReviewContext = { mrUrl: metadata.web_url, title: metadata.title, description: metadata.description ?? "", reviewBaseSha, diffRefs: refs, fullDiff, reviewDiff, discussions: existing, hints, cloneUrl, targetCloneUrl, targetBranch: metadata.target_branch, instructionSha: commit.id, ...(incremental ? { incremental } : {}) };
+    const context: ReviewContext = { mrUrl: metadata.web_url, title: metadata.title, description: metadata.description ?? "", reviewBaseSha, diffRefs: refs, fullDiff, reviewDiff, discussions: existing, hints, cloneUrl, targetCloneUrl, targetBranch: metadata.target_branch, instructionSha, ...(incremental ? { incremental } : {}) };
     return context;
   });
   const loadContext = () => Effect.gen(function* () {
     const metadata = yield* client.get(mr, mergeRequest);
-    if (!current(metadata)) return undefined;
+    if (!current(metadata) || (scope.targetBranch && scope.targetBranch !== metadata.target_branch)) return undefined;
     if (!metadata.diff_refs || metadata.diff_refs.head_sha !== scope.headSha) return yield* Effect.fail(new GitLabError({ message: "MR diff no longer matches the claimed commit" }));
     const refs = metadata.diff_refs;
     const input = yield* readContext(metadata, refs).pipe(Effect.result);

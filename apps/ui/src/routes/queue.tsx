@@ -5,7 +5,7 @@ import { Box, Page, PageLoading, PageTitle } from "@/components/group";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ExpandableRow, useOneOpenRow } from "@/components/expandable-row";
 import { CommitMark, Facts, type FactEntry, MrCell, OwnerName, PhoneRow, PipelineMark, SelectionMark, SeveritySplit, Status } from "@/components/marks";
-import { StageLabels, StageTrack } from "@/components/stage-track";
+import { StageTrack } from "@/components/stage-track";
 import { useAdminQuery } from "@/lib/admin";
 import { api, type Queue as QueueData } from "@/lib/api";
 import { jobStatusLabel, mrLabel, shortSha, workerText } from "@/lib/display";
@@ -75,7 +75,7 @@ function InFlightTable({ rows, now, gitlabUrl, openJob }: { rows: Row[]; now: nu
     <Table>
       <TableHeader className="max-sm:hidden">
         <TableRow>
-          <TableHead>Merge request</TableHead><TableHead className="lg:w-[21.5rem]"><span className="sr-only">Stage: </span><StageLabels /></TableHead><TableHead className="max-lg:hidden">Activity</TableHead>
+          <TableHead>Merge request</TableHead><TableHead className="lg:w-[21.5rem]">Stages</TableHead><TableHead className="max-lg:hidden">Activity</TableHead>
           <TableHead className="text-right">Elapsed</TableHead><TableHead />
         </TableRow>
       </TableHeader>
@@ -92,12 +92,12 @@ function InFlightTable({ rows, now, gitlabUrl, openJob }: { rows: Row[]; now: nu
               <TableCell className="whitespace-normal max-sm:w-full">
                 <div className="max-sm:hidden">{subject}</div>
                 <PhoneRow lead={alert ? <AlertWord state={alert.state} /> : <span className="font-medium">{nowParts(row, now).lead}</span>} time={<>{queueElapsed(row, now)} elapsed</>} subject={subject}>
-                  <StageTrack current={queueStep(row)} warn={alert !== null} />
+                  <StageTrack current={queueStep(row)} stageId={row.stageId} stages={row.pipeline?.map((stage) => stage.id) ?? null} warn={alert !== null} />
                   {nowParts(row, now).detail ? <div className="mt-1.5 text-foreground">{nowParts(row, now).detail}</div> : null}
                 </PhoneRow>
               </TableCell>
               <TableCell className="whitespace-normal max-sm:hidden">
-                <StageTrack current={queueStep(row)} warn={alert !== null} labels={false} />
+                <StageTrack current={queueStep(row)} stageId={row.stageId} stages={row.pipeline?.map((stage) => stage.id) ?? null} warn={alert !== null} />
                 <div className="mt-2 lg:hidden"><Sentence lead={alert ? <AlertWord state={alert.state} /> : nowParts(row, now).lead} detail={nowParts(row, now).detail} /></div>
               </TableCell>
               <TableCell className="whitespace-normal max-lg:hidden"><Sentence lead={alert ? <AlertWord state={alert.state} /> : nowParts(row, now).lead} detail={nowParts(row, now).detail} /></TableCell>
@@ -127,7 +127,7 @@ function nowParts(row: Row, now: number): { lead: string; detail: ReactNode } {
     : step === "detect" ? "Detecting" : step === "validate" ? "Validating" : setupSentence(row.phase);
   if (alert) return { lead, detail: sentenceStart(alert.evidence) };
   if (row.status === "publishing") return { lead, detail: row.publication.total === null ? null : <GitLabWrites row={row} /> };
-  const selection = step === "detect" || step === "validate" ? row.stageModels?.[step] : undefined;
+  const selection = step === "detect" || step === "validate" ? row.pipeline?.find((stage) => stage.id === row.stageId) ?? row.stageModels?.[step] : undefined;
   // The comma belongs to the effort before it, so a wrap never starts a line with it; phones set the activity on a line
   // of its own, as a sentence.
   const active = row.lastActivityAt === null ? null : <span className="whitespace-nowrap text-muted-foreground max-sm:text-xs max-sm:first-letter:uppercase sm:ml-1">last model activity {duration(now - row.lastActivityAt)} ago</span>;
@@ -150,7 +150,9 @@ function JobFacts({ row, alert, projectUrl }: { row: Row; alert: ReturnType<type
   const worker = row.workerId ?? "the worker";
   // The row names the model of the stage it is in, unless it reports trouble; then the fact adds only the other stage.
   const step = queueStep(row);
-  const pipeline: FactEntry = !row.stageModels ? ["Review pipeline", null]
+  const pipeline: FactEntry = row.pipeline ? ["Review pipeline", <span className="grid gap-1">{row.pipeline.map((stage) =>
+    <span key={stage.id} className="[overflow-wrap:anywhere]">{stage.id} <SelectionMark selection={stage} /></span>)}</span>, "wide"]
+    : !row.stageModels ? ["Review pipeline", null]
     : alert || (step !== "detect" && step !== "validate") ? ["Review pipeline", <PipelineMark stageModels={row.stageModels} />, "wide"]
     : step === "detect" ? ["Next stage", <PipelineMark stageModels={row.stageModels} stages={["validate"]} />, "wide"]
     : ["Earlier stage", <PipelineMark stageModels={row.stageModels} stages={["detect"]} />, "wide"];
@@ -164,6 +166,7 @@ function JobFacts({ row, alert, projectUrl }: { row: Row; alert: ReturnType<type
       ) : alert ? <p className="max-w-[65ch]">The lease of {worker} ran out. The next sweep {row.status === "publishing" ? "hands the publication to another worker" : "fails the job as stale and comments on the merge request"}.</p> : null}
       <Facts entries={[
         pipeline,
+        ["Configuration fallback", row.configuration?.warning, "wide"],
         ["Worker", workerText(row.workerId, row.leaseGeneration)],
         ["Commit", <CommitMark sha={row.headSha} projectUrl={projectUrl} />],
         ["Cost so far", row.costUsd > 0 ? usd(row.costUsd) : null],

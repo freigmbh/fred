@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "number",
+      "const": 1
+    },
+    "review": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "language": {
+          "default": "en",
+          "type": "string",
+          "enum": [
+            "en",
+            "de"
+          ]
+        },
+        "verbosity": {
+          "default": "normal",
+          "type": "string",
+          "enum": [
+            "concise",
+            "normal",
+            "detailed"
+          ]
+        },
+        "severities": {
+          "default": "fred:default",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "fred:default"
+            },
+            {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$"
+                  },
+                  "description": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "actionable": {
+                    "type": "boolean"
+                  },
+                  "inline": {
+                    "type": "boolean"
+                  },
+                  "collapsed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "description",
+                  "actionable",
+                  "inline",
+                  "collapsed"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "pipeline": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "stages": {
+          "default": [
+            {
+              "id": "detect",
+              "type": "detect"
+            },
+            {
+              "id": "validate",
+              "type": "validate"
+            }
+          ],
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "maxLength": 128,
+                "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "detect",
+                  "validate"
+                ]
+              },
+              "model": {
+                "default": "fred:default",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "const": "fred:default"
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^~?[a-zA-Z0-9][a-zA-Z0-9._-]*\\/[a-zA-Z0-9][a-zA-Z0-9._:/-]*$"
+                  }
+                ]
+              },
+              "effort": {
+                "default": "fred:default",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "const": "fred:default"
+                  },
+                  {
+                    "type": "string",
+                    "enum": [
+                      "default",
+                      "none",
+                      "minimal",
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
+                    ]
+                  }
+                ]
+              },
+              "prompt": {
+                "default": "fred:default",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "const": "fred:default"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "file": {
+                        "type": "string",
+                        "minLength": 1,
+                        "allOf": [
+                          {
+                            "pattern": "^(?!.*(?:^|\\/)\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!\\/)[^\\\\\\x00-\\x1f]+$"
+                          },
+                          {
+                            "pattern": "\\.md$"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "file"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "text": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "text"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "skills": {
+                "default": [],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(?!.*(?:^|\\/)\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!\\/)[^\\\\\\x00-\\x1f]+$"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "type"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "additionalProperties": false
+}

@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { SeveritySplit, Status } from "@/components/marks";
 import type { Reviews } from "@/lib/api";
-import { jobStatusLabel, jobStatusTone, reasonText } from "@/lib/display";
+import { postedCount, jobStatusLabel, jobStatusTone, reasonText } from "@/lib/display";
 
 type Row = Pick<Reviews["rows"][number], "status" | "findings" | "failureReason" | "reason">;
 
@@ -12,7 +12,7 @@ type Row = Pick<Reviews["rows"][number], "status" | "findings" | "failureReason"
 export function reviewResult(row: Row): { lead: ReactNode; note: ReactNode } {
   if (row.status === "done") {
     const { rejected, duplicate } = row.findings;
-    const posted = row.findings.blocking + row.findings.should_fix + row.findings.nit;
+    const posted = postedCount(row.findings);
     const dropped = [rejected ? `${rejected} rejected` : null, duplicate ? `${duplicate} ${duplicate === 1 ? "duplicate" : "duplicates"}` : null].filter(Boolean).join(", ");
     return {
       lead: posted ? <span className="font-medium">{posted} {posted === 1 ? "finding" : "findings"}</span> : <span className="text-muted-foreground">No findings</span>,

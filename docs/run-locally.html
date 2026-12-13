@@ -113,7 +113,7 @@ docker compose up -d --wait</code></pre>
 <li>Open <code>FRED_DASHBOARD_URL</code> and log in with the deployment URL, which is <code>FRED_PUBLIC_URL</code>, and the admin key from:
 <pre><code>docker compose exec backend ./generate_admin_key.sh</code></pre>
 In <strong>Data &gt; settings</strong>, set <code>globalEnabled</code> to <code>true</code> when the deployment is ready for reviews.</li>
-<li>Connect each project and add its webhook with <a href="setup-gitlab.html">the GitLab setup</a>. The webhook URL is <code>FRED_PUBLIC_URL</code> followed by <code>/api/webhook/gitlab</code>.</li>
+<li>Connect each project and enable push, merge request and comment events on its webhook with <a href="setup-gitlab.html">the GitLab setup</a>. The webhook URL is <code>FRED_PUBLIC_URL</code> followed by <code>/api/webhook/gitlab</code>.</li>
 </ol>
 <p>To upgrade or roll back, check out the release, update <code>FRED_VERSION</code>, and run:</p>
 <pre><code>docker compose build
@@ -170,7 +170,7 @@ pnpm run setup</code></pre>
 <p>Use <code>pnpm run setup</code>. The shorter <code>pnpm setup</code> invokes pnpm's own installer.</p>
 <p>The wizard covers the backend target, controller connection, GitLab, OpenRouter token, review settings, and saving. Each prompt explains its purpose and whether it is required or optional. Press Enter to keep a saved value. For optional fields, enter <code>-</code> to clear the value or restore the displayed default.</p>
 <p>Choose <code>existing</code> for a self-hosted controller that is already running. Choose <code>local</code> to prepare the Docker backend configuration. The local path asks you to start the backend and generate its admin key in a second terminal before continuing. Keep the existing instance secret when using an existing database.</p>
-<p>Allow the read-only controller check to reuse existing runtime values, especially shared secrets and <code>FRED_TOKEN_KEY</code>. The wizard generates <code>FRED_TOKEN_KEY</code> only when none is saved. Applying refuses to replace a different key already on the controller, because every stored project token would become unreadable. The wizard asks for no GitLab token. It explains the remaining GitLab steps: connect each project's <code>0 FRED</code> project access token on the admin <strong>Projects</strong> page, then add its project webhook with <strong>Merge request events</strong> and <strong>Comments</strong>. See <a href="setup-gitlab.html">the GitLab setup</a>. Provider billing is verified during the supervised pilot.</p>
+<p>Allow the read-only controller check to reuse existing runtime values, especially shared secrets and <code>FRED_TOKEN_KEY</code>. The wizard generates <code>FRED_TOKEN_KEY</code> only when none is saved. Applying refuses to replace a different key already on the controller, because every stored project token would become unreadable. The wizard asks for no GitLab token. It explains the remaining GitLab steps: connect each project's <code>0 FRED</code> project access token on the admin <strong>Projects</strong> page, then add its project webhook with <strong>Merge request events</strong>, <strong>Push events</strong> for all branches and <strong>Comments</strong>. See <a href="setup-gitlab.html">the GitLab setup</a>. Provider billing is verified during the supervised pilot.</p>
 <p>The wizard previews the output files and hides secrets. It writes owner-only env files and retains unrelated variables. Applying controller runtime values is a separate confirmation naming the target deployment; the wizard reads the values back to verify the update. It does not deploy functions, start services, call models, or start reviews.</p>
 <p>For a new controller, the closing stage opens the dashboard and provides the initial <code>settings</code> row. Copy it only when no row exists. It starts with <code>globalEnabled: false</code>. The wizard does not change existing policy rows. If you skip applying controller variables or enabling fixture startup, the closing summary names those remaining steps. Rerun the wizard to apply saved values later.</p>
 <p>Copy the worker configuration securely to the service account on the intended worker host. Choose each project's models in the admin UI when connecting it. Configuration is stored in:</p>
@@ -306,13 +306,13 @@ The worker logs <code>FRED worker connected and waiting for reviews</code>. Keep
 <h2 id="verify-finding-commands">Verify finding decisions on a fixture MR</h2>
 <p>Use an existing review on the dedicated fixture MR and the local controller. This procedure posts real GitLab comments and requires explicit fixture-project authorization. The command itself makes no model call. Use a published FRED finding; commands on findings of the retired Claude and Codex bots are rejected.</p>
 <ol>
-<li>Enable <strong>Comments</strong> on the fixture project's existing webhook. Keep <strong>Merge request events</strong> enabled.</li>
+<li>Enable <strong>Comments</strong> on the fixture project's existing webhook. Keep <strong>Merge request events</strong> and <strong>Push events</strong> enabled.</li>
 <li>As the MR author or a project Maintainer, copy the finding reference from its summary or inline comment. Post one plain line:
 <pre><code>fred dismiss &lt;finding-ref&gt; The behavior is intentional.</code></pre>
 Replace <code>&lt;finding-ref&gt;</code> with the published reference. Do not wrap the command in backticks or add another line.</li>
 <li>Wait for the worker to finish any active work on that MR. Check for the dismissal reply, its reason, and its decision reference. If the finding has an inline discussion, expect that discussion to resolve. Summary-only findings receive a separate decision comment.</li>
 <li>Check <code>findingCommandRequests</code>, <code>findingCommands</code>, and <code>findingDecisions</code> in the local dashboard. Expect a completed command and one human decision tied to the source note. The finding remains posted with dismissed disposition. Expect no new review, usage row, or reviewed SHA.</li>
-<li>Check the FRED label. If another open blocking or should-fix finding remains, expect <code>fred-review::findings</code>. Otherwise expect <code>fred-review::clean</code>, including when only nits remain.</li>
+<li>Check the FRED label. If another open actionable finding remains, expect <code>fred-review::findings</code>. Otherwise expect <code>fred-review::clean</code>, including when only nits remain.</li>
 <li>Copy the decision reference from the dismissal reply and post:
 <pre><code>fred undo &lt;decision-ref&gt; The requirement still applies.</code></pre>
 Expect a new audit row, open disposition, and an open inline discussion when one exists. The earlier decision remains stored.</li>

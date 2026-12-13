@@ -39,15 +39,19 @@ describe("publication recovery", () => {
     expect(test.calls.slice(-2)).toEqual(["ack:label", "complete"]);
   });
 
-  it("gives a finding a thread that names its location when GitLab rejects the diff position", async () => {
+  it("keeps a rejected inline finding in the summary even on recovery", async () => {
     const test = testServices();
-    const bodies: string[] = [];
-    const gitlab = { ...test.gitlab, publishDiscussion: (input: { body: string; position?: unknown }) => input.position
-      ? Effect.fail(new GitLabError({ message: "invalid position", status: 400 }))
-      : Effect.sync(() => { bodies.push(input.body); return { discussionId: "discussion-1", noteId: "note-2" }; }) };
-    await Effect.runPromise(publishResult(fixtureJob, await Effect.runPromise(result()), test.control, gitlab));
-    expect(bodies).toEqual([expect.stringMatching(/^`src\/counter\.ts:\d+`\n\n/)]);
-    expect(test.calls).toEqual(["summary", "ack:summary", "ack:finding:0", "label", "ack:label", "link", "complete"]);
+    const intent = await Effect.runPromise(result());
+    const posted = intent.effects[0]!.kind === "summary" ? intent.effects[0]!.body : "";
+    const summaries: string[] = [];
+    const gitlab = { ...test.gitlab,
+      publishDiscussion: () => Effect.fail(new GitLabError({ message: "invalid position", status: 400 })),
+      updateSummary: (input: { rewrite: (body: string) => string }) => Effect.sync(() => { summaries.push(input.rewrite(posted)); }),
+    };
+    await Effect.runPromise(publishResult(fixtureJob, intent, test.control, gitlab));
+    await Effect.runPromise(publishResult({ ...fixtureJob, publicationAcks: [{ key: "summary", noteId: "note-1" }, { key: "finding:0" }] }, intent, test.control, gitlab));
+    expect(summaries).toEqual([expect.stringContaining(intent.findings[0]!.body), summaries[0]]);
+    expect(summaries[0]).not.toMatch(/fred-finding-|until the threads are posted/);
   });
 
   it("stops subsequent effects when a push changes the MR head", async () => {
