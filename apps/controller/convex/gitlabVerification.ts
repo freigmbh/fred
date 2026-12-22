@@ -8,10 +8,12 @@ const noteResponse = z.object({
   system: z.boolean(),
   author: z.object({ id: gitlabId, bot: z.boolean().optional() }),
 });
+const mrUser = z.object({ id: gitlabId });
 const mergeRequestResponse = z.object({
   iid: gitlabId,
   project_id: gitlabId,
-  author: z.object({ id: gitlabId }),
+  author: mrUser,
+  assignees: z.array(mrUser).default([]),
 });
 const membershipResponse = z.object({ id: gitlabId, access_level: z.number().int().nonnegative() });
 
@@ -32,8 +34,6 @@ type CommandNote = { gitlabProjectId: string; mrIid: number; noteId: string; act
 // What verification needs: the project's FRED token, or null when the project is not connected, and every bot user ID to ignore.
 type VerificationAccess = { token: string | null; botIds: string[] };
 
-// Confirms through the project's FRED token that the note still exists unchanged and that its author is the MR author or a Maintainer.
-// Resolves to authorized or denied; ignored for bot actors and gone or edited notes; retry or failed when GitLab or configuration fails.
 export async function authorizeFindingCommand(note: CommandNote, access: VerificationAccess, fetcher: typeof fetch = fetch) {
   if (access.botIds.includes(note.actorId)) return ignored;
   const rest = access.token === null ? null : gitlabRest(access.token, fetcher);
@@ -53,7 +53,7 @@ export async function authorizeFindingCommand(note: CommandNote, access: Verific
     if (!currentMr.ok) return requestFailure(currentMr.status);
     const mr = mergeRequestResponse.parse(await currentMr.json());
     if (String(mr.project_id) !== note.gitlabProjectId || mr.iid !== note.mrIid) return ignored;
-    if (String(mr.author.id) === note.actorId) return authorized;
+    if (mr.author.id === found.author.id || mr.assignees.some(({ id }) => id === found.author.id)) return authorized;
 
     const currentMember = await rest(`${projectPath}/members/all/${note.actorId}`);
     if (currentMember.status === 404) return denied;

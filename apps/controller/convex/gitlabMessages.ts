@@ -54,8 +54,10 @@ export function germanFailure(failure: StoredDiagnosticFailure | undefined, text
   return failure ? failures[failure.category] : "Prüfung nicht möglich. Prüfe die Projektverbindung";
 }
 
+export const findingCommandPermissionDenied = "Only the MR author, current assignees, and project members with Maintainer access or higher can change findings.";
+
 const rejections = new Map([
-  ["Only the MR author or a project Maintainer can change findings.", "Nur der MR-Autor oder ein Maintainer darf Befunde ändern."],
+  [findingCommandPermissionDenied, "Nur der MR-Autor, aktuell zugewiesene Personen und Projektmitglieder mit mindestens der Rolle Maintainer dürfen Befunde ändern."],
   ["Only a dismissal or retraction can be undone.", "Nur das Verwerfen oder Zurückziehen lässt sich rückgängig machen."],
   ["That finding belongs to a retired reviewer account. FRED can only change its own findings.", "FRED kann nur eigene Befunde ändern."],
   ["Finding or decision does not belong to this merge request.", "Dieser Befund oder diese Entscheidung gehört nicht zu diesem Merge Request."],

@@ -15,7 +15,7 @@ function gitlab(replies: Partial<Record<"note" | "mr" | "member", () => Response
     const path = new URL(url).pathname;
     if (path.endsWith("/notes/123")) return replies.note?.() ?? Response.json(currentNote);
     if (path.endsWith("/merge_requests/16")) return replies.mr?.() ?? Response.json(currentMr);
-    if (path.endsWith("/members/all/42")) return replies.member?.() ?? Response.json({ id: 42, access_level: 40 });
+    if (path.endsWith("/members/all/42")) return replies.member?.() ?? Response.json({ id: 42, access_level: 30 });
     throw new Error("unexpected GitLab request");
   };
   return { fetcher, calls };
@@ -28,8 +28,11 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it("authorizes the verified MR author without a project membership request", async () => {
-  const api = gitlab();
+it.each([
+  { role: "author", mr: currentMr },
+  { role: "assignee", mr: { ...currentMr, author: { id: 99 }, assignees: [{ id: 51 }, { id: 42 }] } },
+])("authorizes the verified MR $role without a project membership request", async ({ mr }) => {
+  const api = gitlab({ mr: () => Response.json(mr) });
   expect(await authorizeFindingCommand(note, access, api.fetcher)).toEqual({ kind: "authorized" });
   expect(api.calls.map(({ url }) => url)).toEqual([
     "https://gitlab.invalid/api/v4/projects/7/merge_requests/16/notes/123",
@@ -50,9 +53,9 @@ it.each([40, 50])("authorizes effective membership access %i, including inherite
   expect(api.calls.at(-1)?.url).toBe("https://gitlab.invalid/api/v4/projects/7/members/all/42");
 });
 
-it.each([10, 20, 30, 404])("rejects a non-author with membership result %i", async (access_level) => {
+it.each([10, 20, 30, 404])("rejects a reviewer with no other MR role and membership result %i", async (access_level) => {
   const api = gitlab({
-    mr: () => Response.json({ ...currentMr, author: { id: 99 } }),
+    mr: () => Response.json({ ...currentMr, author: { id: 99 }, assignees: [{ id: 51 }], reviewers: [{ id: 42 }] }),
     member: () => access_level === 404 ? new Response(null, { status: 404 }) : Response.json({ id: 42, access_level }),
   });
   expect(await authorizeFindingCommand(note, access, api.fetcher)).toEqual({

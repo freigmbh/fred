@@ -307,7 +307,7 @@ The worker logs <code>FRED worker connected and waiting for reviews</code>. Keep
 <p>Use an existing review on the dedicated fixture MR and the local controller. This procedure posts real GitLab comments and requires explicit fixture-project authorization. The command itself makes no model call. Use a published FRED finding; commands on findings of the retired Claude and Codex bots are rejected.</p>
 <ol>
 <li>Enable <strong>Comments</strong> on the fixture project's existing webhook. Keep <strong>Merge request events</strong> and <strong>Push events</strong> enabled.</li>
-<li>As the MR author or a project Maintainer, copy the finding reference from its summary or inline comment. Post one plain line:
+<li>As the MR author, a current assignee, or a project member with at least Maintainer access, copy the finding reference from its summary or inline comment. Post one plain line:
 <pre><code>fred dismiss &lt;finding-ref&gt; The behavior is intentional.</code></pre>
 Replace <code>&lt;finding-ref&gt;</code> with the published reference. Do not wrap the command in backticks or add another line.</li>
 <li>Wait for the worker to finish any active work on that MR. Check for the dismissal reply, its reason, and its decision reference. If the finding has an inline discussion, expect that discussion to resolve. Summary-only findings receive a separate decision comment.</li>

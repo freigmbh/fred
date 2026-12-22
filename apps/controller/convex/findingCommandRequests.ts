@@ -2,7 +2,7 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx } from "./_generated/server";
-import { germanForMr } from "./gitlabMessages";
+import { findingCommandPermissionDenied, germanForMr } from "./gitlabMessages";
 import { gitlabRetryDelaysMs } from "./gitlabRest";
 import { authorizeFindingCommand } from "./gitlabVerification";
 import { noteKeys } from "./noteKeys";
@@ -105,7 +105,7 @@ export const finish = internalMutation({
     }
     const { body: _, ...command } = receipt.command;
     await ctx.runMutation(internal.findingCommands.enqueue, { ...command, gitlabProjectId: project.gitlabProjectId, noteId: receipt.noteId,
-      ...(args.outcome.kind === "denied" ? { rejection: "Only the MR author or a project Maintainer can change findings." } : {}),
+      ...(args.outcome.kind === "denied" ? { rejection: findingCommandPermissionDenied } : {}),
     });
     await ctx.db.patch(receipt._id, { status: "done" });
   },

@@ -205,7 +205,7 @@ it("creates one durable rejection note when the verified author lacks permission
   const notes = await f.t.run((ctx) => ctx.db.query("mrNotes").collect());
   expect(notes).toHaveLength(1);
   expect(notes[0]).toMatchObject({ provider: "fred", status: "sent",
-    body: "Finding command rejected: Only the MR author or a project Maintainer can change findings.",
+    body: "Finding command rejected: Only the MR author, current assignees, and project members with Maintainer access or higher can change findings.",
   });
 });
 
